@@ -185,7 +185,7 @@ class ConnectorTest extends TestCase
         $this->assertSame(['payment/simplified/merchant_id' => '505127'], $guardados);
     }
 
-    /** Una credencial nueva se usa y se guarda en plano; la otra, enmascarada, queda como estaba. */
+    /** Una credencial nueva se usa y se guarda; la otra, enmascarada, queda como estaba. */
     public function testCredencialNuevaSeUsaYSeGuarda(): void
     {
         $this->guardadas('key-guardada', 'sec-guardado');
