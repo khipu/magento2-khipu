@@ -163,7 +163,7 @@ class Simplified extends AbstractMethod
     /**
      * Guarda en el pago el medio de Khipu que eligió el comprador, validando que
      * siga activo en la tabla. Sin medio (botón único, o checkouts por REST o
-     * GraphQL que no lo mandan) el cobro se crea sin restricción, como en 2.7.0.
+     * GraphQL que no lo mandan) no guarda nada: validate() decide.
      */
     public function assignData(DataObject $data)
     {
@@ -203,7 +203,9 @@ class Simplified extends AbstractMethod
 
         $info = $this->getInfoInstance();
         $methodId = $info->getAdditionalInformation(self::INFO_METHOD);
-        if (!is_string($methodId) || $methodId === '') {
+        $sinMedio = !is_string($methodId) || $methodId === '';
+        if ($sinMedio && !$this->methodsTable->isConfigured()) {
+            // Botón único sin tabla conectada: cobro sin restricción, como en 2.7.0.
             return $this;
         }
 
@@ -213,6 +215,21 @@ class Simplified extends AbstractMethod
         } else {
             $moneda = (string) $info->getQuote()->getQuoteCurrencyCode();
             $total = $info->getQuote()->getGrandTotal();
+        }
+
+        if ($sinMedio) {
+            // Con tabla, un cobro sin medio dejaría pagar con cualquier medio de la
+            // cuenta, también los que el comercio apagó (checkouts por REST o GraphQL
+            // que no mandan el medio). Si solo un medio activo sirve para este total,
+            // se usa ese; si no, hay que elegir.
+            $fila = $this->unicoMedioPagable($moneda, $total);
+            if ($fila === null) {
+                throw new LocalizedException(__('Elige un medio de pago de Khipu.'));
+            }
+            $info->setAdditionalInformation(self::INFO_METHOD, (string) $fila['id']);
+            $info->setAdditionalInformation(self::INFO_METHOD_TITLE, (string) ($fila['title'] ?? $fila['id']));
+
+            return $this;
         }
 
         if (PaymentMethods::outOfRange($methodId, $moneda, $total)) {
@@ -225,6 +242,23 @@ class Simplified extends AbstractMethod
         }
 
         return $this;
+    }
+
+    /**
+     * La fila activa que sirve para este total, si es una sola. Con ninguna o
+     * con varias, null.
+     *
+     * @param mixed $total
+     */
+    private function unicoMedioPagable(string $moneda, $total): ?array
+    {
+        $pagables = array_values(array_filter(
+            $this->methodsTable->activeMethods(),
+            static fn($fila) => is_array($fila) && (string) ($fila['id'] ?? '') !== ''
+                && !PaymentMethods::outOfRange((string) $fila['id'], $moneda, $total)
+        ));
+
+        return count($pagables) === 1 ? $pagables[0] : null;
     }
 
     /**
@@ -252,6 +286,16 @@ class Simplified extends AbstractMethod
             : __('%1 solo permite pagos de menos de %2 %3. Elige otro medio de pago.', $medio, $rango['max'], $rango['currency']);
     }
 
+    /**
+     * Token de un cobro nuevo (va en `custom` y el webhook lo compara). 32
+     * caracteres hexadecimales en minúscula, el mismo formato de antes, pero
+     * de un generador criptográfico (random_bytes).
+     */
+    public static function nuevoToken(): string
+    {
+        return bin2hex(random_bytes(16));
+    }
+
     public function getKhipuRequest(Order $order)
     {
         $payment = $order->getPayment();
@@ -266,7 +310,7 @@ class Simplified extends AbstractMethod
             return $existente;
         }
 
-        $token = substr(md5(rand()), 0, 32);
+        $token = self::nuevoToken();
         $payment->setAdditionalInformation('khipu_order_token', $token);
         $payment->save();
 

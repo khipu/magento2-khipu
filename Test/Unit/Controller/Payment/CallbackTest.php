@@ -9,6 +9,11 @@ use Khipu\Payment\Model\Refund\CaptureRegistrar;
 use Khipu\Payment\Model\Refund\RefundException;
 use Khipu\Payment\Model\Refund\Service as RefundService;
 use Khipu\Payment\Model\Simplified;
+use Magento\Backend\Model\UrlInterface as BackendUrl;
+use Magento\Framework\Controller\Result\Json;
+use Magento\Framework\Controller\Result\JsonFactory;
+use Magento\Framework\Lock\LockManagerInterface;
+use Magento\Framework\Notification\NotifierInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Sales\Model\Order;
 use Magento\Sales\Model\Order\Config as OrderConfig;
@@ -24,6 +29,9 @@ class CallbackTest extends TestCase
     private Callback $callback;
     private RefundService&MockObject $service;
     private LoggerInterface&MockObject $logger;
+    private NotifierInterface&MockObject $notifier;
+    /** Código HTTP de la última respuesta de execute(). */
+    private ?int $ultimoCodigo = null;
 
     protected function setUp(): void
     {
@@ -52,6 +60,13 @@ class CallbackTest extends TestCase
         $this->logger = $this->createMock(LoggerInterface::class);
         $this->inyectar('khipuLogger', $this->logger);
         $this->inyectar('chargeDeleter', new PendingChargeDeleter($this->service, $this->logger));
+        $this->notifier = $this->createMock(NotifierInterface::class);
+        $this->inyectar('notifier', $this->notifier);
+        $backendUrl = $this->createMock(BackendUrl::class);
+        $backendUrl->method('getUrl')->willReturnCallback(
+            static fn($ruta, $params) => 'https://tienda.test/admin/' . $ruta . '/order_id/' . $params['order_id'] . '/'
+        );
+        $this->inyectar('backendUrl', $backendUrl);
     }
 
     protected function tearDown(): void
@@ -76,12 +91,13 @@ class CallbackTest extends TestCase
         ?string $cobroYaRegistrado = null,
         ?string $cobroGuardado = 'q3prvfhnazc9',
         ?string $state = null,
-        ?string $notaYaDejada = null
+        ?string $notaYaDejada = null,
+        ?string $token = 'token-1'
     ): Order {
         $payment = $this->createMock(Payment::class);
         $payment->method('getAdditionalInformation')->willReturnCallback(
             static fn($key = null) => match ($key) {
-                'khipu_order_token' => 'token-1',
+                'khipu_order_token' => $token,
                 'khipu_payment_id' => $cobroGuardado,
                 Callback::PAID_AFTER_CANCEL, Callback::PAID_TWICE => $notaYaDejada,
                 default => null,
@@ -94,6 +110,7 @@ class CallbackTest extends TestCase
 
         $order = $this->createMock(Order::class);
         $order->method('getIncrementId')->willReturn('000000088');
+        $order->method('getId')->willReturn(88);
         $order->method('getGrandTotal')->willReturn(1.0);
         $order->method('getOrderCurrencyCode')->willReturn('PEN');
         $order->method('getPayment')->willReturn($payment);
@@ -229,6 +246,13 @@ class CallbackTest extends TestCase
         $sender->expects($this->never())->method('send');
         $this->inyectar('orderSender', $sender);
         $this->logger->expects($this->once())->method('warning')->with($this->stringContains('pedido ya pagado'));
+        $this->notifier->expects($this->once())->method('addMajor')->with(
+            'Khipu: el pedido #000000088 se pagó dos veces',
+            'Khipu informó que el cobro q3prvfhnazc9 se pagó (1.00 PEN), pero el pedido #000000088 ya estaba pagado '
+                . 'con el cobro otro-cobro. No se facturó de nuevo. Revisa si el comprador pagó dos veces y, si es así, '
+                . 'devuélvele el dinero de uno de los cobros.',
+            'https://tienda.test/admin/khipupayment/order/view/order_id/88/'
+        );
 
         $this->callback->validateKhipuCallback($order, $this->notificacionLigoPay(), '3.0');
     }
@@ -249,6 +273,7 @@ class CallbackTest extends TestCase
     {
         $order = $this->orden('otro-cobro', 'q3prvfhnazc9', null, 'q3prvfhnazc9');
         $order->expects($this->never())->method('addCommentToStatusHistory');
+        $this->notifier->expects($this->never())->method('addMajor');
         $order->expects($this->never())->method('save');
 
         $this->callback->validateKhipuCallback($order, $this->notificacionLigoPay(), '3.0');
@@ -314,6 +339,12 @@ class CallbackTest extends TestCase
         $sender->expects($this->never())->method('send');
         $this->inyectar('orderSender', $sender);
         $this->service->expects($this->never())->method('getPayment');
+        $this->notifier->expects($this->once())->method('addMajor')->with(
+            'Khipu: pago recibido en el pedido cancelado #000000088',
+            'Khipu informó que el cobro q3prvfhnazc9 se pagó (1.00 PEN), pero el pedido #000000088 ya estaba cancelado. '
+                . 'No se facturó. Revisa el caso: entrega lo pagado con un pedido nuevo o devuelve el dinero al comprador.',
+            'https://tienda.test/admin/khipupayment/order/view/order_id/88/'
+        );
         $this->logger->expects($this->once())->method('warning')->with(
             $this->stringContains('pedido cancelado'),
             $this->callback(static fn($ctx) => $ctx['payment_id'] === 'q3prvfhnazc9'
@@ -328,6 +359,7 @@ class CallbackTest extends TestCase
     {
         $order = $this->orden(null, 'q3prvfhnazc9', Order::STATE_CANCELED, 'q3prvfhnazc9');
         $order->expects($this->never())->method('addCommentToStatusHistory');
+        $this->notifier->expects($this->never())->method('addMajor');
         $order->expects($this->never())->method('prepareInvoice');
         $order->expects($this->never())->method('save');
         $this->service->expects($this->never())->method('getPayment');
@@ -603,14 +635,17 @@ class CallbackTest extends TestCase
         $notificacion['payer_name'] = 'Nombre Pagador';
         $notificacion['bank_account_number'] = '000123456';
         $notificacion['responsible_user_email'] = 'responsable@example.com';
+        // Un campo que Khipu agregue más adelante tampoco se guarda (lista permitida).
+        $notificacion['payer_phone'] = '+51 999 999 999';
         $registrar = $this->createMock(CaptureRegistrar::class);
         $registrar->expects($this->once())->method('register')->with(
             $this->anything(),
             $this->anything(),
             'q3prvfhnazc9',
             $this->callback(static function (array $guardada): bool {
-                foreach (Callback::PERSONAL_FIELDS as $campo) {
-                    if (array_key_exists($campo, $guardada)) {
+                $permitidos = array_flip(Callback::STORED_FIELDS);
+                foreach (array_keys($guardada) as $campo) {
+                    if (!isset($permitidos[$campo])) {
                         return false;
                     }
                 }
@@ -625,5 +660,219 @@ class CallbackTest extends TestCase
         $this->inyectar('captureRegistrar', $registrar);
 
         $this->callback->validateKhipuCallback($order, $notificacion, '3.0');
+    }
+
+    /** El pago normal no deja aviso en el panel: solo los casos que el comercio debe revisar. */
+    public function testPagoNormalNoDejaAvisoEnElPanel(): void
+    {
+        $this->notifier->expects($this->never())->method('addMajor');
+
+        $this->callback->validateKhipuCallback($this->orden(), $this->notificacionLigoPay(), '3.0');
+    }
+
+    /** Si el aviso falla, la nota ya quedó: se anota en el log y Khipu recibe su 200. */
+    public function testAvisoQueFallaNoCambiaLaRespuesta(): void
+    {
+        $order = $this->orden(null, 'q3prvfhnazc9', Order::STATE_CANCELED);
+        $order->expects($this->once())->method('save');
+        $this->notifier->method('addMajor')->willThrowException(new \RuntimeException('tabla llena'));
+        $this->logger->expects($this->once())->method('error')->with($this->stringContains('aviso en el panel'));
+
+        $this->callback->validateKhipuCallback($order, $this->notificacionLigoPay(), '3.0');
+    }
+
+    /** El aviso no lleva datos del pagador aunque vengan en la notificación. */
+    public function testElAvisoNoLlevaDatosDelPagador(): void
+    {
+        $order = $this->orden('otro-cobro');
+        $notificacion = ['payer_name' => 'Nombre Pagador', 'personal_identifier' => '12.345.678-9']
+            + $this->notificacionLigoPay();
+        $this->notifier->expects($this->once())->method('addMajor')->with(
+            $this->anything(),
+            $this->callback(static fn($txt) => !str_contains($txt, 'cliente@example.com')
+                && !str_contains($txt, 'Nombre Pagador') && !str_contains($txt, '12.345.678-9')),
+            $this->anything()
+        );
+
+        $this->callback->validateKhipuCallback($order, $notificacion, '3.0');
+    }
+
+    public static function tokensQueNoCalzan(): array
+    {
+        return [
+            'token guardado vacío y custom vacío' => ['', ''],
+            'sin token guardado y sin custom' => [null, null],
+            'sin token guardado y custom vacío' => [null, ''],
+            'custom que falta' => ['token-1', null],
+            'custom vacío' => ['token-1', ''],
+            'custom que no es texto' => ['token-1', ['token-1']],
+            'custom con otro token' => ['token-1', 'token-2'],
+        ];
+    }
+
+    /**
+     * Antes `null == null` pasaba: una notificación sin custom calzaba con un
+     * pedido sin token. Ahora un token vacío nunca calza y se compara con hash_equals.
+     *
+     * @dataProvider tokensQueNoCalzan
+     */
+    public function testTokenVacioOQueNoCalzaSeRechaza(?string $guardado, $custom): void
+    {
+        $order = $this->orden(null, 'q3prvfhnazc9', null, null, $guardado);
+        $order->expects($this->never())->method('prepareInvoice');
+        $order->expects($this->never())->method('save');
+        $notificacion = $this->notificacionLigoPay();
+        if ($custom === null) {
+            unset($notificacion['custom']);
+        } else {
+            $notificacion['custom'] = $custom;
+        }
+
+        $this->expectExceptionMessage('Invalid transaction ID');
+        $this->callback->validateKhipuCallback($order, $notificacion, '3.0');
+    }
+
+    /** Callback con el cuerpo, la configuración y el candado que pide cada test de execute(). */
+    private function callbackParaExecute(string $cuerpo, LockManagerInterface $candado, Order $order): Callback&MockObject
+    {
+        $callback = $this->getMockBuilder(Callback::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['leerCuerpo', 'validateKhipuCallback'])
+            ->getMock();
+        $callback->method('leerCuerpo')->willReturn($cuerpo);
+
+        $scopeConfig = $this->createMock(ScopeConfigInterface::class);
+        $scopeConfig->method('getValue')->willReturnCallback(
+            static fn($path) => $path === 'payment/simplified/merchant_secret' ? self::SECRET : null
+        );
+        $jsonFactory = $this->createMock(JsonFactory::class);
+        $jsonFactory->method('create')->willReturnCallback(function () {
+            $json = $this->getMockBuilder(Json::class)->disableOriginalConstructor()
+                ->onlyMethods(['setData', 'setStatusHeader'])->getMock();
+            $json->method('setData')->willReturnSelf();
+            $json->method('setStatusHeader')->willReturnCallback(function ($codigo) use ($json) {
+                $this->ultimoCodigo = $codigo;
+                return $json;
+            });
+            return $json;
+        });
+        $modelo = $this->createMock(Order::class);
+        $modelo->method('loadByIncrementId')->willReturn($order);
+
+        foreach ([
+            'scopeConfig' => $scopeConfig,
+            'resultJsonFactory' => $jsonFactory,
+            'lockManager' => $candado,
+            'order' => $modelo,
+            'khipuLogger' => $this->logger,
+        ] as $prop => $valor) {
+            $r = new \ReflectionProperty(Callback::class, $prop);
+            $r->setAccessible(true);
+            $r->setValue($callback, $valor);
+        }
+
+        return $callback;
+    }
+
+    private function ejecutar(Callback $callback, string $cuerpo): ?int
+    {
+        $_SERVER['HTTP_X_KHIPU_SIGNATURE'] = $this->firmar($cuerpo);
+        try {
+            $this->ultimoCodigo = null;
+            $callback->execute();
+            return $this->ultimoCodigo;
+        } finally {
+            unset($_SERVER['HTTP_X_KHIPU_SIGNATURE']);
+        }
+    }
+
+    /** Otra notificación del mismo pedido tiene el candado: 503 sin cargar el pedido; Khipu reintenta. */
+    public function testSinCandadoSeRespondeReintentoSinTocarElPedido(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $candado = $this->createMock(LockManagerInterface::class);
+        $candado->expects($this->once())->method('lock')->with('khipu_order_000000088', Callback::LOCK_TIMEOUT)
+            ->willReturn(false);
+        $candado->expects($this->never())->method('unlock');
+        $callback = $this->callbackParaExecute($cuerpo, $candado, $this->orden());
+        $callback->expects($this->never())->method('validateKhipuCallback');
+        $this->logger->expects($this->once())->method('warning')->with($this->stringContains('en curso'));
+
+        $this->assertSame(Callback::HTTP_RETRY, $this->ejecutar($callback, $cuerpo));
+    }
+
+    /** El pedido se carga y se procesa con el candado tomado, y el candado se suelta después. */
+    public function testElPedidoSeProcesaDentroDelCandadoYSeSuelta(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $tomado = false;
+        $candado = $this->createMock(LockManagerInterface::class);
+        $candado->method('lock')->willReturnCallback(function () use (&$tomado) {
+            $tomado = true;
+            return true;
+        });
+        $candado->expects($this->once())->method('unlock')->with('khipu_order_000000088')
+            ->willReturnCallback(function () use (&$tomado) {
+                $tomado = false;
+                return true;
+            });
+        $callback = $this->callbackParaExecute($cuerpo, $candado, $this->orden());
+        $callback->expects($this->once())->method('validateKhipuCallback')
+            ->willReturnCallback(function () use (&$tomado) {
+                $this->assertTrue($tomado, 'se procesa con el candado tomado');
+            });
+
+        $this->assertSame(200, $this->ejecutar($callback, $cuerpo));
+        $this->assertFalse($tomado);
+    }
+
+    public static function salidasDelCallback(): array
+    {
+        return [
+            'rechazo (400)' => [new \Exception('Amount mismatch'), 400],
+            'reintento (503)' => [new \Exception('retry', Callback::HTTP_RETRY), Callback::HTTP_RETRY],
+        ];
+    }
+
+    /** @dataProvider salidasDelCallback */
+    public function testElCandadoSeSueltaTambienAlRechazar(\Exception $error, int $codigo): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $candado = $this->createMock(LockManagerInterface::class);
+        $candado->method('lock')->willReturn(true);
+        $candado->expects($this->once())->method('unlock');
+        $callback = $this->callbackParaExecute($cuerpo, $candado, $this->orden());
+        $callback->method('validateKhipuCallback')->willThrowException($error);
+
+        $this->assertSame($codigo, $this->ejecutar($callback, $cuerpo));
+    }
+
+    /** Un error que no es Exception (p. ej. TypeError) sale igual, pero suelta el candado. */
+    public function testElCandadoSeSueltaAnteUnErrorInesperado(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $candado = $this->createMock(LockManagerInterface::class);
+        $candado->method('lock')->willReturn(true);
+        $candado->expects($this->once())->method('unlock');
+        $callback = $this->callbackParaExecute($cuerpo, $candado, $this->orden());
+        $callback->method('validateKhipuCallback')->willThrowException(new \TypeError('boom'));
+
+        $this->expectException(\TypeError::class);
+        $this->ejecutar($callback, $cuerpo);
+    }
+
+    /** Pedido que no existe: 404, y el candado se suelta. */
+    public function testPedidoInexistenteSueltaElCandado(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $candado = $this->createMock(LockManagerInterface::class);
+        $candado->method('lock')->willReturn(true);
+        $candado->expects($this->once())->method('unlock');
+        $vacio = $this->createMock(Order::class);
+        $vacio->method('getId')->willReturn(null);
+        $callback = $this->callbackParaExecute($cuerpo, $candado, $vacio);
+        $callback->expects($this->never())->method('validateKhipuCallback');
+
+        $this->assertSame(404, $this->ejecutar($callback, $cuerpo));
     }
 }

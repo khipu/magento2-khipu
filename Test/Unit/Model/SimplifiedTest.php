@@ -1127,8 +1127,58 @@ class SimplifiedTest extends TestCase
             'simplificada bajo 500 PEN' => ['SIMPLIFIED_TRANSFER', 'PEN', 300.00],
             'simplificada sobre 500 PEN' => ['SIMPLIFIED_TRANSFER', 'PEN', 900.00],
             'NAVE no tiene tope' => ['NAVE', 'ARS', 900000.00],
-            'sin medio elegido (botón único, REST)' => [null, 'PEN', 900.00],
+            'sin medio elegido y sin tabla (botón único)' => [null, 'PEN', 900.00],
         ];
+    }
+
+    /**
+     * Con tabla y sin medio (REST o GraphQL que no lo mandan): antes el cobro iba
+     * sin restricción y se podía pagar con un medio que el comercio apagó. Si
+     * un solo medio activo sirve para el total, se usa ese.
+     */
+    public function testValidateSinMedioConTablaUsaElUnicoMedioQueSirve(): void
+    {
+        $this->pagoDePedido(null, 'PEN', 100.00);
+        $this->methodsTable->method('isConfigured')->willReturn(true);
+        $this->methodsTable->method('activeMethods')->willReturn([
+            $this->fila('LIGOPAY', Simplified::MODE_EMBEDDED, 'QR'),
+            $this->fila('REGULAR_TRANSFER', Simplified::MODE_REDIRECT, 'Transferencia'),
+        ]);
+        $guardado = [];
+        $this->method->getInfoInstance()->method('setAdditionalInformation')->willReturnCallback(
+            function ($clave, $valor) use (&$guardado) {
+                $guardado[$clave] = $valor;
+            }
+        );
+
+        $this->method->validate();
+
+        $this->assertSame([Simplified::INFO_METHOD => 'LIGOPAY', Simplified::INFO_METHOD_TITLE => 'QR'], $guardado);
+    }
+
+    public static function sinMedioConTablaQueNoSePuedeElegir(): array
+    {
+        return [
+            'dos medios sirven' => [['SIMPLIFIED_TRANSFER', 'LIGOPAY'], 100.00],
+            'ninguno sirve para el total' => [['LIGOPAY'], 900.00],
+            'todos apagados' => [[], 100.00],
+        ];
+    }
+
+    /** @dataProvider sinMedioConTablaQueNoSePuedeElegir */
+    public function testValidateSinMedioConTablaPideElegir(array $activos, float $total): void
+    {
+        $this->pagoDePedido(null, 'PEN', $total);
+        $this->methodsTable->method('isConfigured')->willReturn(true);
+        $this->methodsTable->method('activeMethods')->willReturn(
+            array_map(fn($id) => $this->fila($id, Simplified::MODE_EMBEDDED), $activos)
+        );
+        $this->method->getInfoInstance()->expects($this->never())->method('setAdditionalInformation');
+
+        $this->expectException(LocalizedException::class);
+        $this->expectExceptionMessage('Elige un medio de pago de Khipu.');
+
+        $this->method->validate();
     }
 
     public function testValidateRechazaLigoPaySobreElTope(): void
@@ -1315,5 +1365,39 @@ class SimplifiedTest extends TestCase
     public function testLaInformacionDelPagoSeMuestraConElBloqueDeKhipu(): void
     {
         $this->assertSame(\Khipu\Payment\Block\Info::class, $this->method->getInfoBlockType());
+    }
+
+    /** Token del cobro: mismo formato de siempre (32 hex en minúscula), de random_bytes. */
+    public function testNuevoTokenTiene32HexYNoSeRepite(): void
+    {
+        $tokens = [];
+        for ($i = 0; $i < 1000; $i++) {
+            $token = Simplified::nuevoToken();
+            $this->assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $token);
+            $tokens[$token] = true;
+        }
+
+        $this->assertCount(1000, $tokens);
+    }
+
+    /** Cuerpo de un método de Simplified, tal como está en el archivo. */
+    private function cuerpoDe(string $metodo): string
+    {
+        $r = new \ReflectionMethod(Simplified::class, $metodo);
+        $lineas = file((string) $r->getFileName());
+
+        return implode('', array_slice($lineas, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+    }
+
+    /**
+     * El token sale de random_bytes (el formato no distingue un generador débil,
+     * así que se revisa el código), y getKhipuRequest lo usa en vez de uno propio.
+     */
+    public function testElTokenUsaUnGeneradorCriptografico(): void
+    {
+        $this->assertStringContainsString('random_bytes(16)', $this->cuerpoDe('nuevoToken'));
+        $cobro = $this->cuerpoDe('getKhipuRequest');
+        $this->assertStringContainsString('$token = self::nuevoToken();', $cobro);
+        $this->assertDoesNotMatchRegularExpression('/\\b(mt_)?rand\\(|md5\\(|uniqid\\(/', $cobro);
     }
 }

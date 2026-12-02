@@ -7,7 +7,10 @@ use Khipu\Payment\Model\Refund\CaptureRegistrar;
 use Khipu\Payment\Model\Refund\RefundException;
 use Khipu\Payment\Model\Refund\Service as RefundService;
 use Psr\Log\LoggerInterface;
+use Magento\Backend\Model\UrlInterface as BackendUrl;
 use Magento\Framework\App\Action\Action;
+use Magento\Framework\Lock\LockManagerInterface;
+use Magento\Framework\Notification\NotifierInterface;
 use Magento\Framework\App\Action\Context;
 use Magento\Sales\Model\Order;
 use Magento\Framework\App\CsrfAwareActionInterface;
@@ -28,6 +31,15 @@ class Callback extends Action implements CsrfAwareActionInterface
     protected $refundService;
     protected $khipuLogger;
     protected $chargeDeleter;
+    protected $lockManager;
+    protected $notifier;
+    protected $backendUrl;
+
+    /**
+     * Segundos que una notificación espera a otra del mismo pedido. Si no se
+     * libera, se responde 503 y Khipu reintenta.
+     */
+    public const LOCK_TIMEOUT = 10;
 
     /**
      * payment_id del último pago que Khipu informó para este pedido ya cancelado
@@ -39,19 +51,23 @@ class Callback extends Action implements CsrfAwareActionInterface
     public const PAID_TWICE = 'khipu_paid_twice';
 
     /**
-     * Campos de la notificación que no se guardan (ni en el historial ni en la
-     * transacción de captura): datos del pagador, del usuario responsable y el
-     * asunto y cuerpo del cobro. Minimización, Ley 21.719.
+     * Únicos campos de la notificación que se guardan en la transacción de
+     * captura (khipu_raw_notification): datos del cobro, el medio y el banco.
+     * Es una lista permitida: los datos del pagador (nombre, correo, RUT/DNI,
+     * cuenta), el usuario responsable, el asunto y cuerpo, el token `custom` y
+     * cualquier campo que Khipu agregue más adelante no se guardan.
+     * Minimización, Ley 21.719.
      */
-    public const PERSONAL_FIELDS = [
-        'payer_name', 'payer_email', 'personal_identifier', 'bank_account_number',
-        'responsible_user_email', 'subject', 'body',
+    public const STORED_FIELDS = [
+        'payment_id', 'receiver_id', 'transaction_id', 'amount', 'discount', 'currency',
+        'payment_method', 'bank', 'bank_id', 'receipt_url', 'conciliation_date',
+        'out_of_date_conciliation',
     ];
 
-    /** La notificación sin PERSONAL_FIELDS, para guardarla en la transacción de captura. */
+    /** Solo los STORED_FIELDS de la notificación, para guardarla en la transacción de captura. */
     public static function sinDatosPersonales(array $notificationData): array
     {
-        return array_diff_key($notificationData, array_flip(self::PERSONAL_FIELDS));
+        return array_intersect_key($notificationData, array_flip(self::STORED_FIELDS));
     }
 
     /** Código de la excepción (y respuesta HTTP) para que Khipu reintente la notificación. */
@@ -67,7 +83,10 @@ class Callback extends Action implements CsrfAwareActionInterface
         CaptureRegistrar $captureRegistrar,
         RefundService $refundService,
         LoggerInterface $khipuLogger,
-        PendingChargeDeleter $chargeDeleter
+        PendingChargeDeleter $chargeDeleter,
+        LockManagerInterface $lockManager,
+        NotifierInterface $notifier,
+        BackendUrl $backendUrl
     )
     {
         parent::__construct($context);
@@ -80,6 +99,9 @@ class Callback extends Action implements CsrfAwareActionInterface
         $this->refundService = $refundService;
         $this->khipuLogger = $khipuLogger;
         $this->chargeDeleter = $chargeDeleter;
+        $this->lockManager = $lockManager;
+        $this->notifier = $notifier;
+        $this->backendUrl = $backendUrl;
     }
 
     public function createCsrfValidationException(RequestInterface $request): ?InvalidRequestException
@@ -99,7 +121,7 @@ class Callback extends Action implements CsrfAwareActionInterface
         if (!$secret) {
             throw new \Exception('Missing secret in configuration');
         }
-        $raw_post = file_get_contents('php://input');
+        $raw_post = $this->leerCuerpo();
         $signature = $_SERVER['HTTP_X_KHIPU_SIGNATURE'] ?? '';
 
         if (!$signature) {
@@ -113,24 +135,55 @@ class Callback extends Action implements CsrfAwareActionInterface
 
         $notificationData = json_decode($raw_post, true);
 
-        if (isset($notificationData['payment_id'])) {
-            $order = $this->order->loadByIncrementId($notificationData['transaction_id']);
-            if ($order->getId()) {
-                try {
-                    $this->validateKhipuCallback($order, $notificationData, '3.0');
-                } catch (\Exception $e) {
-                    // 503 = no se pudo decidir ahora (Khipu no respondió, o el cobro sigue en
-                    // verificación): Khipu reintenta. Todo lo demás es un rechazo (400).
-                    $codigo = $e->getCode() === self::HTTP_RETRY ? self::HTTP_RETRY : 400;
-                    return $this->resultJsonFactory->create()->setData(['error' => $e->getMessage()])->setStatusHeader($codigo);
-                }
-                return $this->resultJsonFactory->create()->setData(['success' => true])->setStatusHeader(200);
-            } else {
-                return $this->resultJsonFactory->create()->setData(['error' => 'Order not found'])->setStatusHeader(404);
-            }
-        } else {
+        if (!is_array($notificationData) || !isset($notificationData['payment_id'])) {
             return $this->resultJsonFactory->create()->setData(['error' => 'Invalid notification data'])->setStatusHeader(400);
         }
+
+        // Dos notificaciones del mismo pedido a la vez (reintento de Khipu, o dos
+        // cobros pagados) podrían facturar dos veces: se atienden de a una. El
+        // pedido se carga dentro del candado, así la segunda ve lo que guardó la primera.
+        $incrementId = (string) ($notificationData['transaction_id'] ?? '');
+        $candado = 'khipu_order_' . $incrementId;
+        if (!$this->lockManager->lock($candado, self::LOCK_TIMEOUT)) {
+            $this->khipuLogger->warning('Notificación pospuesta: otra notificación del mismo pedido está en curso; se pide reintento', [
+                'order' => $incrementId,
+                'payment_id' => (string) $notificationData['payment_id'],
+            ]);
+            return $this->resultJsonFactory->create()
+                ->setData(['error' => 'Order is being processed, retry later'])
+                ->setStatusHeader(self::HTTP_RETRY);
+        }
+
+        try {
+            return $this->procesar($notificationData, $incrementId);
+        } finally {
+            $this->lockManager->unlock($candado);
+        }
+    }
+
+    /** Cuerpo crudo de la notificación (aparte para poder probar execute()). */
+    protected function leerCuerpo(): string
+    {
+        return (string) file_get_contents('php://input');
+    }
+
+    private function procesar(array $notificationData, string $incrementId)
+    {
+        $order = $this->order->loadByIncrementId($incrementId);
+        if (!$order->getId()) {
+            return $this->resultJsonFactory->create()->setData(['error' => 'Order not found'])->setStatusHeader(404);
+        }
+
+        try {
+            $this->validateKhipuCallback($order, $notificationData, '3.0');
+        } catch (\Exception $e) {
+            // 503 = no se pudo decidir ahora (Khipu no respondió, o el cobro sigue en
+            // verificación): Khipu reintenta. Todo lo demás es un rechazo (400).
+            $codigo = $e->getCode() === self::HTTP_RETRY ? self::HTTP_RETRY : 400;
+            return $this->resultJsonFactory->create()->setData(['error' => $e->getMessage()])->setStatusHeader($codigo);
+        }
+
+        return $this->resultJsonFactory->create()->setData(['success' => true])->setStatusHeader(200);
     }
 
     /**
@@ -188,10 +241,13 @@ class Callback extends Action implements CsrfAwareActionInterface
         // nuevo por cobro), así que solo se compara cuando la notificación es del cobro
         // guardado. La de un cobro anterior trae el token viejo: la decide la consulta a
         // Khipu de verificarCobroDistinto (pedido, estado, monto y moneda).
-        if (!$conCobroAnterior
-            && $notificationData['custom'] != $payment->getAdditionalInformation('khipu_order_token')
-        ) {
-            throw new \Exception('Invalid transaction ID');
+        if (!$conCobroAnterior) {
+            // Comparación en tiempo constante; un token vacío (o que falta) nunca calza.
+            $token = (string) $payment->getAdditionalInformation('khipu_order_token');
+            $custom = $notificationData['custom'] ?? '';
+            if ($token === '' || !is_string($custom) || !hash_equals($token, $custom)) {
+                throw new \Exception('Invalid transaction ID');
+            }
         }
 
         if ($notificationData['amount'] != number_format($order->getGrandTotal(),
@@ -357,6 +413,58 @@ class Callback extends Action implements CsrfAwareActionInterface
             $cobroPagado !== '' ? $cobroPagado : '-'
         ));
         $order->save();
+
+        $this->avisarEnElPanel(
+            $order,
+            __('Khipu: el pedido #%1 se pagó dos veces', $order->getIncrementId()),
+            __(
+                'Khipu informó que el cobro %1 se pagó (%2 %3), pero el pedido #%4 ya estaba pagado con el cobro %5. '
+                . 'No se facturó de nuevo. Revisa si el comprador pagó dos veces y, si es así, devuélvele el dinero de uno de los cobros.',
+                $paymentId,
+                $notificationData['amount'],
+                $notificationData['currency'],
+                $order->getIncrementId(),
+                $cobroPagado !== '' ? $cobroPagado : '-'
+            )
+        );
+    }
+
+    /**
+     * Aviso en el panel de Magento (campana de notificaciones), con enlace al
+     * pedido, para un pago que el comercio tiene que revisar. Se llama una sola
+     * vez por cobro: después de guardar la marca PAID_AFTER_CANCEL o PAID_TWICE,
+     * que corta las repeticiones. Sin datos del pagador. Si falla, queda en el
+     * log y la respuesta a Khipu no cambia: la nota del historial ya quedó.
+     */
+    private function avisarEnElPanel(Order $order, $titulo, $descripcion): void
+    {
+        try {
+            $this->notifier->addMajor((string) $titulo, (string) $descripcion, $this->urlDelPedido($order));
+        } catch (\Throwable $e) {
+            $this->khipuLogger->error('No se pudo dejar el aviso en el panel', [
+                'order' => $order->getIncrementId(),
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Enlace al pedido en el admin. La notificación se procesa fuera del admin,
+     * donde no hay clave secreta de URL: el enlace va a una acción del módulo
+     * que no la exige y redirige al pedido con la clave (Adminhtml\Order\View).
+     */
+    private function urlDelPedido(Order $order): string
+    {
+        try {
+            $this->backendUrl->turnOffSecretKey();
+            return (string) $this->backendUrl->getUrl('khipupayment/order/view', ['order_id' => $order->getId()]);
+        } catch (\Throwable $e) {
+            $this->khipuLogger->warning('No se pudo armar el enlace al pedido para el aviso', [
+                'order' => $order->getIncrementId(),
+                'error' => $e->getMessage(),
+            ]);
+            return '';
+        }
     }
 
     /**
@@ -460,5 +568,18 @@ class Callback extends Action implements CsrfAwareActionInterface
             $notificationData['currency']
         ));
         $order->save();
+
+        $this->avisarEnElPanel(
+            $order,
+            __('Khipu: pago recibido en el pedido cancelado #%1', $order->getIncrementId()),
+            __(
+                'Khipu informó que el cobro %1 se pagó (%2 %3), pero el pedido #%4 ya estaba cancelado. '
+                . 'No se facturó. Revisa el caso: entrega lo pagado con un pedido nuevo o devuelve el dinero al comprador.',
+                $paymentId,
+                $notificationData['amount'],
+                $notificationData['currency'],
+                $order->getIncrementId()
+            )
+        );
     }
 }
