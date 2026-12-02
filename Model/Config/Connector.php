@@ -58,8 +58,10 @@ class Connector
             );
         }
 
-        // Con el campo embebido ya retirado del admin, solo un '0' guardado antes
-        // significa que el comercio tenía el embebido apagado.
+        // Modo inicial de la fila de la simplificada: con el campo embebido ya
+        // retirado del admin, solo un '0' guardado antes significa que el comercio
+        // tenía el embebido apagado. Las filas nuevas de QR parten embebidas siempre
+        // (ver MethodsTableMerger::merge).
         $embebido = $this->scopeConfig->getValue(self::EMBEDDED_PATH);
         $modoInicial = $embebido !== null && (string)$embebido === '0' ? 'redirect' : 'embedded';
 

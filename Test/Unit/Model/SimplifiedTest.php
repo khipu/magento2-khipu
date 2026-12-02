@@ -479,19 +479,94 @@ class SimplifiedTest extends TestCase
     public function testSimplificadaEmbebidaConLaCuentaQueLaTieneEsEmbebido(): void
     {
         $this->tablaCon($this->fila(PaymentMethods::SIMPLIFIED_TRANSFER, Simplified::MODE_EMBEDDED));
-        $this->paymentMethods->method('hasSimplifiedTransfer')->willReturn(true);
+        $this->paymentMethods->method('hasMethod')->with('SIMPLIFIED_TRANSFER')->willReturn(true);
 
         $modo = $this->method->resolveMode('SIMPLIFIED_TRANSFER');
 
         $this->assertSame(Simplified::MODE_EMBEDDED, $modo);
-        $this->assertNull($this->method->mandatoryPaymentMethod('SIMPLIFIED_TRANSFER', Simplified::MODE_EMBEDDED));
+        // Con el medio obligatorio el modal va directo a los bancos, sin «Pagar con QR».
+        $this->assertSame(
+            'SIMPLIFIED_TRANSFER',
+            $this->method->mandatoryPaymentMethod('SIMPLIFIED_TRANSFER', Simplified::MODE_EMBEDDED)
+        );
+    }
+
+    /** @dataProvider mediosQr */
+    public function testQrEmbebidoConLaCuentaQueLoTieneAbreElModalConSuMedio(string $id): void
+    {
+        $this->tablaCon($this->fila($id, Simplified::MODE_EMBEDDED));
+        $this->paymentMethods->expects($this->once())->method('hasMethod')->with($id)->willReturn(true);
+
+        $modo = $this->method->resolveMode($id);
+
+        $this->assertSame(Simplified::MODE_EMBEDDED, $modo);
+        $this->assertSame($id, $this->method->mandatoryPaymentMethod($id, $modo));
+    }
+
+    /** @dataProvider mediosQr */
+    public function testQrEmbebidoSinElMedioEnLaCuentaRedirigeSinRestriccion(string $id): void
+    {
+        $this->tablaCon($this->fila($id, Simplified::MODE_EMBEDDED));
+        $this->paymentMethods->method('hasMethod')->willReturn(false);
+
+        $modo = $this->method->resolveMode($id);
+
+        $this->assertSame(Simplified::MODE_REDIRECT, $modo);
+        $this->assertNull($this->method->mandatoryPaymentMethod($id, $modo));
+    }
+
+    /** @dataProvider mediosQr */
+    public function testQrEnRedireccionRestringeYNoConsultaMedios(string $id): void
+    {
+        $this->tablaCon($this->fila($id, Simplified::MODE_REDIRECT));
+        $this->paymentMethods->expects($this->never())->method('hasMethod');
+
+        $modo = $this->method->resolveMode($id);
+
+        $this->assertSame(Simplified::MODE_REDIRECT, $modo);
+        $this->assertSame($id, $this->method->mandatoryPaymentMethod($id, $modo));
+    }
+
+    public static function mediosQr(): array
+    {
+        return ['LigoPay' => ['LIGOPAY'], 'NAVE' => ['NAVE']];
+    }
+
+    /**
+     * La transferencia normal no está en Khipu Web (confirmado por Khipu):
+     * redirige siempre, aunque la tabla guardada diga "embedded" (una tabla
+     * guardada mientras esa fila tuvo switch), sin consultar la cuenta. Y el
+     * cobro va sin medio obligatorio: con él, Khipu deja sin medios un cobro de
+     * 500 PEN o menos.
+     *
+     * @dataProvider transferenciaNormal
+     */
+    public function testTransferenciaNormalSiempreRedirigeYNoRestringe(string $id, string $modoGuardado): void
+    {
+        $this->tablaCon($this->fila($id, $modoGuardado));
+        $this->paymentMethods->expects($this->never())->method('hasMethod');
+
+        $modo = $this->method->resolveMode($id);
+
+        $this->assertSame(Simplified::MODE_REDIRECT, $modo);
+        $this->assertNull($this->method->mandatoryPaymentMethod($id, $modo));
+    }
+
+    public static function transferenciaNormal(): array
+    {
+        return [
+            'REGULAR_TRANSFER en redirección' => ['REGULAR_TRANSFER', Simplified::MODE_REDIRECT],
+            'REGULAR_TRANSFER guardada como embedded' => ['REGULAR_TRANSFER', Simplified::MODE_EMBEDDED],
+            'REGULAR en redirección' => ['REGULAR', Simplified::MODE_REDIRECT],
+            'REGULAR guardada como embedded' => ['REGULAR', Simplified::MODE_EMBEDDED],
+        ];
     }
 
     /** Como en 2.7.0: si la cuenta perdió la simplificada, redirige y no restringe. */
     public function testEmbebidaSinSimplificadaRedirigeSinRestriccion(): void
     {
         $this->tablaCon($this->fila(PaymentMethods::SIMPLIFIED_TRANSFER, Simplified::MODE_EMBEDDED));
-        $this->paymentMethods->method('hasSimplifiedTransfer')->willReturn(false);
+        $this->paymentMethods->method('hasMethod')->willReturn(false);
 
         $this->assertSame(Simplified::MODE_REDIRECT, $this->method->resolveMode('SIMPLIFIED_TRANSFER'));
         $this->assertNull($this->method->mandatoryPaymentMethod('SIMPLIFIED_TRANSFER', Simplified::MODE_REDIRECT));
@@ -500,7 +575,7 @@ class SimplifiedTest extends TestCase
     public function testSimplificadaEnRedireccionRestringeYNoConsultaMedios(): void
     {
         $this->tablaCon($this->fila(PaymentMethods::SIMPLIFIED_TRANSFER, Simplified::MODE_REDIRECT));
-        $this->paymentMethods->expects($this->never())->method('hasSimplifiedTransfer');
+        $this->paymentMethods->expects($this->never())->method('hasMethod');
 
         $modo = $this->method->resolveMode('SIMPLIFIED_TRANSFER');
 
@@ -511,15 +586,26 @@ class SimplifiedTest extends TestCase
         );
     }
 
-    public function testOtroMedioRedirigeRestringido(): void
+    /**
+     * Un medio que el plugin no conoce redirige con su id, diga lo que diga su
+     * fila: no se sabe si Khipu Web lo atiende.
+     *
+     * @dataProvider modos
+     */
+    public function testMedioDesconocidoRedirigeRestringido(string $modoGuardado): void
     {
-        $this->tablaCon($this->fila('LIGOPAY', Simplified::MODE_REDIRECT, 'QR'));
-        $this->paymentMethods->expects($this->never())->method('hasSimplifiedTransfer');
+        $this->tablaCon($this->fila('YAPE', $modoGuardado, 'Yape'));
+        $this->paymentMethods->expects($this->never())->method('hasMethod');
 
-        $modo = $this->method->resolveMode('LIGOPAY');
+        $modo = $this->method->resolveMode('YAPE');
 
         $this->assertSame(Simplified::MODE_REDIRECT, $modo);
-        $this->assertSame('LIGOPAY', $this->method->mandatoryPaymentMethod('LIGOPAY', $modo));
+        $this->assertSame('YAPE', $this->method->mandatoryPaymentMethod('YAPE', $modo));
+    }
+
+    public static function modos(): array
+    {
+        return ['redirect' => [Simplified::MODE_REDIRECT], 'embedded' => [Simplified::MODE_EMBEDDED]];
     }
 
     private function embebidoDe270(?string $valor): void
@@ -579,7 +665,7 @@ class SimplifiedTest extends TestCase
     {
         $this->methodsTable->method('activeMethods')->willReturn([]);
         $this->methodsTable->method('findActive')->willReturn(null);
-        $this->paymentMethods->expects($this->never())->method('hasSimplifiedTransfer');
+        $this->paymentMethods->expects($this->never())->method('hasMethod');
 
         $modo = $this->method->resolveMode('LIGOPAY');
 
@@ -699,14 +785,43 @@ class SimplifiedTest extends TestCase
         $this->assertNull($this->method->existingPaymentResponse($order, Simplified::MODE_REDIRECT));
     }
 
-    /** Inexistente: Khipu responde 4xx y hay que crear otro. */
-    public function testCobroQueKhipuYaNoTieneSeReemplaza(): void
+    /**
+     * No se sabe si el cobro sigue vivo: crear otro podría duplicar. El 429 antes
+     * caía en "crear otro". El 403 es API key rechazada (confirmado por Khipu), no
+     * cobro ajeno; Khipu no responde 401, se prueba igual por si acaso.
+     *
+     * @dataProvider respuestasQueNoDicenNada
+     */
+    public function testSiNoSeSabeElEstadoDelCobroNoSeCreaOtro(int $codigo): void
     {
-        [$order] = $this->ordenConCobroPrevio();
-        $this->refundService->method('getPayment')
-            ->willThrowException(new RefundException('Error de validación', 400));
+        [$order, $payment] = $this->ordenConCobroPrevio();
+        $this->refundService->method('getPayment')->willThrowException(
+            new RefundException('error', $codigo, '{"status":' . $codigo . ',"message":"error"}')
+        );
+        $order->expects($this->never())->method('addCommentToStatusHistory');
+        $payment->expects($this->never())->method('unsAdditionalInformation');
+        $payment->expects($this->never())->method('setAdditionalInformation');
 
-        $this->assertNull($this->method->existingPaymentResponse($order, Simplified::MODE_REDIRECT));
+        $respuesta = $this->method->existingPaymentResponse($order, Simplified::MODE_REDIRECT);
+
+        $this->assertSame([
+            'reason' => 'No pudimos confirmar el estado de tu pago en Khipu. Intenta nuevamente en unos segundos.',
+            'status' => false,
+        ], $respuesta);
+    }
+
+    public static function respuestasQueNoDicenNada(): array
+    {
+        return [
+            '401' => [401],
+            '403' => [403],
+            '404: no dice nada del cobro (antes se leía como inexistente)' => [404],
+            '429' => [429],
+            '500' => [500],
+            '503' => [503],
+            'sin respuesta' => [0],
+            '200 sin los campos de un cobro' => [200],
+        ];
     }
 
     /** Sin respuesta de Khipu no se sabe si el cobro sigue vivo: crear otro podría duplicar. */
@@ -761,6 +876,80 @@ class SimplifiedTest extends TestCase
         $this->assertTrue($respuesta['status']);
         $this->assertSame('https://khipu.com/payment/manual/cqnt0m9cj1io', $respuesta['payment_url']);
         $this->assertSame(Simplified::MODE_REDIRECT, $respuesta['mode']);
+    }
+
+    /** La transferencia normal se crea sin medio obligatorio: va a su URL propia. */
+    public function testBuildPaymentResponseDeLaTransferenciaNormalUsaTransferUrl(): void
+    {
+        [$order, $payment] = $this->ordenConPago();
+        $payment->method('getAdditionalInformation')->willReturnCallback(
+            static fn($key) => $key === Simplified::INFO_METHOD ? 'REGULAR_TRANSFER' : null
+        );
+
+        $respuesta = $this->method->buildPaymentResponse($order, [
+            'payment_id' => 'cqnt0m9cj1io',
+            'payment_url' => 'https://khipu.com/payment/info/cqnt0m9cj1io',
+            'transfer_url' => 'https://khipu.com/payment/manual/cqnt0m9cj1io',
+            'ligopay_url' => 'https://khipu.com/payment/ligopay/cqnt0m9cj1io',
+        ], Simplified::MODE_REDIRECT);
+
+        $this->assertSame('https://khipu.com/payment/manual/cqnt0m9cj1io', $respuesta['payment_url']);
+    }
+
+    /** En embebido esa URL es el respaldo si el modal no puede atender el pago. */
+    public function testBuildPaymentResponseEmbebidoLlevaLaUrlDelMedioComoRespaldo(): void
+    {
+        [$order, $payment] = $this->ordenConPago();
+        $payment->method('getAdditionalInformation')->willReturnCallback(
+            static fn($key) => $key === Simplified::INFO_METHOD ? 'LIGOPAY' : null
+        );
+
+        $respuesta = $this->method->buildPaymentResponse($order, [
+            'payment_id' => 'cqnt0m9cj1io',
+            'payment_url' => 'https://khipu.com/payment/info/cqnt0m9cj1io',
+            'ligopay_url' => 'https://khipu.com/payment/ligopay/cqnt0m9cj1io',
+            'transfer_url' => 'https://khipu.com/payment/manual/cqnt0m9cj1io',
+        ], Simplified::MODE_EMBEDDED);
+
+        $this->assertSame([
+            'status' => true,
+            'payment_url' => 'https://khipu.com/payment/info/cqnt0m9cj1io',
+            'payment_id' => 'cqnt0m9cj1io',
+            'mode' => Simplified::MODE_EMBEDDED,
+        ], $respuesta);
+    }
+
+    public function testBuildPaymentResponseDeLaTransferenciaNormalSinTransferUrlUsaPaymentUrl(): void
+    {
+        [$order, $payment] = $this->ordenConPago();
+        $payment->method('getAdditionalInformation')->willReturnCallback(
+            static fn($key) => $key === Simplified::INFO_METHOD ? 'REGULAR_TRANSFER' : null
+        );
+
+        $respuesta = $this->method->buildPaymentResponse($order, [
+            'payment_id' => 'cqnt0m9cj1io',
+            'payment_url' => 'https://khipu.com/payment/info/cqnt0m9cj1io',
+        ], Simplified::MODE_REDIRECT);
+
+        $this->assertSame('https://khipu.com/payment/info/cqnt0m9cj1io', $respuesta['payment_url']);
+    }
+
+    /** Los demás medios siguen yendo a payment_url, que con el medio obligatorio muestra solo ese medio. */
+    public function testBuildPaymentResponseDeLigoPayUsaPaymentUrlAunqueVengaTransferUrl(): void
+    {
+        [$order, $payment] = $this->ordenConPago();
+        $payment->method('getAdditionalInformation')->willReturnCallback(
+            static fn($key) => $key === Simplified::INFO_METHOD ? 'LIGOPAY' : null
+        );
+
+        $respuesta = $this->method->buildPaymentResponse($order, [
+            'payment_id' => 'cqnt0m9cj1io',
+            'payment_url' => 'https://khipu.com/payment/info/cqnt0m9cj1io',
+            'transfer_url' => 'https://khipu.com/payment/manual/cqnt0m9cj1io',
+            'ligopay_url' => 'https://khipu.com/payment/ligopay/cqnt0m9cj1io',
+        ], Simplified::MODE_REDIRECT);
+
+        $this->assertSame('https://khipu.com/payment/info/cqnt0m9cj1io', $respuesta['payment_url']);
     }
 
     public function testBuildPaymentResponseSinNingunaUrlEsError(): void
@@ -870,6 +1059,252 @@ class SimplifiedTest extends TestCase
         $this->tablaCon($this->fila('LIGOPAY', Simplified::MODE_REDIRECT));
 
         $this->assertTrue($this->method->isOfferedInCheckout());
+    }
+
+    // ------------------------------------------------------------------
+    // Rangos en soles: LigoPay hasta 500, transferencia normal sobre 500
+    // (PaymentMethods::limitOf)
+    // ------------------------------------------------------------------
+
+    /** scopeConfig que responde $valores por ruta (y null al resto). */
+    private function configuracion(array $valores = []): void
+    {
+        $scopeConfig = $this->createMock(ScopeConfigInterface::class);
+        $scopeConfig->method('getValue')->willReturnCallback(
+            static fn($path) => $valores[$path] ?? null
+        );
+        $this->inyectar('_scopeConfig', $scopeConfig);
+    }
+
+    private function direccionDePeru(): \Magento\Sales\Model\Order\Address&MockObject
+    {
+        $direccion = $this->createMock(\Magento\Sales\Model\Order\Address::class);
+        $direccion->method('getCountryId')->willReturn('PE');
+
+        return $direccion;
+    }
+
+    /** Pago de un pedido: validate() corre así al crear el pedido. */
+    private function pagoDePedido(?string $medio, string $moneda, float $total, ?string $titulo = 'LigoPay'): void
+    {
+        $this->configuracion();
+
+        $order = $this->createMock(Order::class);
+        $order->method('getBillingAddress')->willReturn($this->direccionDePeru());
+        $order->method('getOrderCurrencyCode')->willReturn($moneda);
+        $order->method('getGrandTotal')->willReturn($total);
+
+        $info = $this->createMock(Payment::class);
+        $info->method('getOrder')->willReturn($order);
+        $info->method('getAdditionalInformation')->willReturnCallback(
+            static fn($key = null) => [
+                Simplified::INFO_METHOD => $medio,
+                Simplified::INFO_METHOD_TITLE => $titulo,
+            ][$key] ?? null
+        );
+        $this->method->setInfoInstance($info);
+    }
+
+    /** @dataProvider totalesQuePasan */
+    public function testValidateAceptaElMedioDentroDeSuTope(?string $medio, string $moneda, float $total): void
+    {
+        $this->pagoDePedido($medio, $moneda, $total);
+
+        $this->assertSame($this->method, $this->method->validate());
+    }
+
+    public static function totalesQuePasan(): array
+    {
+        return [
+            'LigoPay con 500,00 PEN exactos' => ['LIGOPAY', 'PEN', 500.00],
+            'LigoPay con 499,99 PEN' => ['LIGOPAY', 'PEN', 499.99],
+            'LigoPay bajo el tope' => ['LIGOPAY', 'PEN', 1.00],
+            'LigoPay en otra moneda no tiene tope' => ['LIGOPAY', 'USD', 900.00],
+            'transferencia normal sobre 500 PEN' => ['REGULAR_TRANSFER', 'PEN', 900.00],
+            'transferencia normal con 500,01 PEN' => ['REGULAR_TRANSFER', 'PEN', 500.01],
+            'transferencia normal en CLP a cualquier monto' => ['REGULAR_TRANSFER', 'CLP', 300.00],
+            'transferencia normal en ARS a cualquier monto' => ['REGULAR_TRANSFER', 'ARS', 300.00],
+            'simplificada bajo 500 PEN' => ['SIMPLIFIED_TRANSFER', 'PEN', 300.00],
+            'simplificada sobre 500 PEN' => ['SIMPLIFIED_TRANSFER', 'PEN', 900.00],
+            'NAVE no tiene tope' => ['NAVE', 'ARS', 900000.00],
+            'sin medio elegido (botón único, REST)' => [null, 'PEN', 900.00],
+        ];
+    }
+
+    public function testValidateRechazaLigoPaySobreElTope(): void
+    {
+        $this->pagoDePedido('LIGOPAY', 'PEN', 500.01);
+
+        $this->expectException(LocalizedException::class);
+        $this->expectExceptionMessage('LigoPay solo permite pagos de hasta 500 PEN. Elige otro medio de pago.');
+
+        $this->method->validate();
+    }
+
+    /** @dataProvider normalCon500OMenos */
+    public function testValidateRechazaLaTransferenciaNormalCon500OMenos(float $total): void
+    {
+        $this->pagoDePedido('REGULAR_TRANSFER', 'PEN', $total, 'Transferencia normal');
+
+        $this->expectException(LocalizedException::class);
+        $this->expectExceptionMessage('Transferencia normal solo permite pagos de más de 500 PEN. Elige otro medio de pago.');
+
+        $this->method->validate();
+    }
+
+    public static function normalCon500OMenos(): array
+    {
+        return ['500,00 exactos' => [500.00], '499,99' => [499.99], '300' => [300.00]];
+    }
+
+    /**
+     * Borde confirmado por Khipu (LigoPay ≤ 500, normal > 500). Si alguna vez cambia a
+     * «manual ≥ 500, Ligo < 500», los mensajes tienen que seguir diciendo la verdad.
+     *
+     * @dataProvider mensajesPorBorde
+     */
+    public function testElMensajeNombraElBordeQueNoSeCumplio(array $rango, float $total, string $esperado): void
+    {
+        $metodo = new \ReflectionMethod(Simplified::class, 'fueraDeRango');
+        $metodo->setAccessible(true);
+
+        $this->assertSame($esperado, (string) $metodo->invoke($this->method, 'Medio', $rango, $total));
+    }
+
+    public static function mensajesPorBorde(): array
+    {
+        $min = fn(bool $inclusivo) => ['currency' => 'PEN', 'min' => 500, 'min_inclusive' => $inclusivo, 'max' => null, 'max_inclusive' => true];
+        $max = fn(bool $inclusivo) => ['currency' => 'PEN', 'min' => null, 'min_inclusive' => true, 'max' => 500, 'max_inclusive' => $inclusivo];
+        $fin = ' 500 PEN. Elige otro medio de pago.';
+
+        return [
+            'mínimo exclusivo (hoy)' => [$min(false), 500.00, 'Medio solo permite pagos de más de' . $fin],
+            'mínimo inclusivo (borde alternativo)' => [$min(true), 499.99, 'Medio solo permite pagos desde' . $fin],
+            'máximo inclusivo (hoy)' => [$max(true), 500.01, 'Medio solo permite pagos de hasta' . $fin],
+            'máximo exclusivo (borde alternativo)' => [$max(false), 500.00, 'Medio solo permite pagos de menos de' . $fin],
+        ];
+    }
+
+    public function testValidateSinTituloGuardadoNombraElMedioPorSuId(): void
+    {
+        $this->pagoDePedido('LIGOPAY', 'PEN', 800.00, null);
+
+        $this->expectException(LocalizedException::class);
+        $this->expectExceptionMessage('LIGOPAY solo permite pagos de hasta 500 PEN. Elige otro medio de pago.');
+
+        $this->method->validate();
+    }
+
+    /** Carro con ese total y moneda (getGrandTotal y getQuoteCurrencyCode son métodos mágicos de Quote). */
+    private function carro(string $moneda, float $total): \Magento\Quote\Model\Quote&MockObject
+    {
+        $direccion = $this->createMock(\Magento\Quote\Model\Quote\Address::class);
+        $direccion->method('getCountryId')->willReturn('PE');
+
+        $quote = $this->getMockBuilder(\Magento\Quote\Model\Quote::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getBillingAddress', 'getStoreId'])
+            ->addMethods(['getQuoteCurrencyCode', 'getGrandTotal'])
+            ->getMock();
+        $quote->method('getBillingAddress')->willReturn($direccion);
+        $quote->method('getStoreId')->willReturn(1);
+        $quote->method('getQuoteCurrencyCode')->willReturn($moneda);
+        $quote->method('getGrandTotal')->willReturn($total);
+
+        return $quote;
+    }
+
+    /** Al fijar el medio en el carro (antes de que exista el pedido) la regla es la misma. */
+    public function testValidateEnElCarroRechazaLigoPaySobreElTope(): void
+    {
+        $this->configuracion();
+        $info = $this->createMock(\Magento\Quote\Model\Quote\Payment::class);
+        $info->method('getQuote')->willReturn($this->carro('PEN', 620.50));
+        $info->method('getAdditionalInformation')->willReturnCallback(
+            static fn($key = null) => $key === Simplified::INFO_METHOD ? 'LIGOPAY' : null
+        );
+        $this->method->setInfoInstance($info);
+
+        $this->expectException(LocalizedException::class);
+        $this->expectExceptionMessage('LIGOPAY solo permite pagos de hasta 500 PEN. Elige otro medio de pago.');
+
+        $this->method->validate();
+    }
+
+    /** Deja el método activo y con estas filas activas en la tabla conectada. */
+    private function checkoutCon(array $filas): void
+    {
+        $this->configuracion(['payment/simplified/active' => '1']);
+        $this->inyectar('_eventManager', $this->createMock(EventManagerInterface::class));
+        $this->methodsTable->method('isConfigured')->willReturn(true);
+        $this->methodsTable->method('activeMethods')->willReturn($filas);
+    }
+
+    public function testSoloLigoPayActivoYCarroSobreElTopeOcultaKhipu(): void
+    {
+        $this->checkoutCon([$this->fila('LIGOPAY', Simplified::MODE_REDIRECT)]);
+
+        $this->assertFalse($this->method->isAvailable($this->carro('PEN', 500.01)));
+    }
+
+    public function testSoloLigoPayActivoYCarroEnElTopeMuestraKhipu(): void
+    {
+        $this->checkoutCon([$this->fila('LIGOPAY', Simplified::MODE_REDIRECT)]);
+
+        $this->assertTrue($this->method->isAvailable($this->carro('PEN', 500.00)));
+    }
+
+    public function testSoloTransferenciaNormalYCarroDe500OMenosOcultaKhipu(): void
+    {
+        $this->checkoutCon([$this->fila('REGULAR_TRANSFER', Simplified::MODE_REDIRECT)]);
+
+        $this->assertFalse($this->method->isAvailable($this->carro('PEN', 500.00)));
+    }
+
+    public function testSoloTransferenciaNormalYCarroSobre500MuestraKhipu(): void
+    {
+        $this->checkoutCon([$this->fila('REGULAR_TRANSFER', Simplified::MODE_REDIRECT)]);
+
+        $this->assertTrue($this->method->isAvailable($this->carro('PEN', 500.01)));
+    }
+
+    public function testSoloTransferenciaNormalEnClpNoTieneCorte(): void
+    {
+        $this->checkoutCon([$this->fila('REGULAR_TRANSFER', Simplified::MODE_REDIRECT)]);
+
+        $this->assertTrue($this->method->isAvailable($this->carro('CLP', 300.00)));
+    }
+
+    /** Cuenta simplificada + manual (sin LigoPay), con 300 PEN queda la simplificada. */
+    public function testSimplificadaYNormalCon300PenMuestraKhipu(): void
+    {
+        $this->checkoutCon([
+            $this->fila('SIMPLIFIED_TRANSFER', Simplified::MODE_EMBEDDED),
+            $this->fila('REGULAR_TRANSFER', Simplified::MODE_REDIRECT),
+        ]);
+
+        $this->assertTrue($this->method->isAvailable($this->carro('PEN', 300.00)));
+    }
+
+    public function testCarroSobreElTopeConOtroMedioActivoMuestraKhipu(): void
+    {
+        $this->checkoutCon([
+            $this->fila('LIGOPAY', Simplified::MODE_REDIRECT),
+            $this->fila('REGULAR_TRANSFER', Simplified::MODE_REDIRECT),
+        ]);
+
+        $this->assertTrue($this->method->isAvailable($this->carro('PEN', 900.00)));
+    }
+
+    /** Botón único de 2.7.x: no hay medio elegido ni tope que aplicar. */
+    public function testSinTablaElTopeNoOcultaKhipu(): void
+    {
+        $this->configuracion(['payment/simplified/active' => '1']);
+        $this->inyectar('_eventManager', $this->createMock(EventManagerInterface::class));
+        $this->methodsTable->method('isConfigured')->willReturn(false);
+        $this->methodsTable->method('activeMethods')->willReturn([]);
+
+        $this->assertTrue($this->method->isAvailable($this->carro('PEN', 900.00)));
     }
 
     public function testElCodigoDelMetodoSigueSiendoSimplified(): void

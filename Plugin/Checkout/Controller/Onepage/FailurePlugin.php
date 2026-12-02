@@ -1,7 +1,7 @@
 <?php
 namespace Khipu\Payment\Plugin\Checkout\Controller\Onepage;
 
-use Khipu\Payment\Model\Refund\RefundException;
+use Khipu\Payment\Model\PendingChargeDeleter;
 use Khipu\Payment\Model\Refund\Service as RefundService;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\Controller\Result\RedirectFactory;
@@ -20,6 +20,7 @@ class FailurePlugin
     protected $refundService;
     protected $khipuLogger;
     protected $messageManager;
+    private PendingChargeDeleter $chargeDeleter;
 
     public function __construct(
         CheckoutSession $checkoutSession,
@@ -37,6 +38,9 @@ class FailurePlugin
         $this->refundService = $refundService;
         $this->khipuLogger = $khipuLogger;
         $this->messageManager = $messageManager;
+        // Sin dependencias de Magento: se arma aquí con el mismo servicio y el
+        // mismo log, y el constructor del plugin no cambia.
+        $this->chargeDeleter = new PendingChargeDeleter($refundService, $khipuLogger);
     }
 
     public function aroundExecute(
@@ -59,11 +63,20 @@ class FailurePlugin
             }
 
             $quote = $this->quoteFactory->create()->loadByIdWithoutStore($order->getQuoteId());
+            // El cobro ya se resolvió aquí: el observer de cancelación no lo consulta otra vez.
+            $order->setData(PendingChargeDeleter::RESOLVED_FLAG, true);
             $order->cancel()->save();
 
             if ($quote->getId()) {
                 $quote->setIsActive(1)->setReservedOrderId(null)->save();
                 $this->checkoutSession->replaceQuote($quote);
+
+                // Vale para cualquier medio y modo: cerrar el modal de Khipu Web,
+                // que el modal termine en error, o volver desde la página de Khipu
+                // sin pagar. Es el único mensaje que ve el comprador.
+                $this->messageManager->addNoticeMessage(
+                    __('El pago con Khipu no se completó y tu pedido fue cancelado. Puedes intentar de nuevo.')
+                );
 
                 $resultRedirect = $this->resultRedirectFactory->create();
                 $resultRedirect->setPath('checkout/cart');
@@ -76,44 +89,12 @@ class FailurePlugin
     }
 
     /**
-     * Borra el cobro en Khipu antes de cancelar la orden. Devuelve si la orden se
-     * puede cancelar.
-     *
-     * Mismo criterio que el conector de VTEX (abandonPayment): primero se borra
-     * en Khipu, y si Khipu no lo permite (el cobro ya está pagado o en
-     * verificación) no se cancela, para no perder un pago real. Un 404 significa
-     * que el cobro ya no existe, así que no hay nada que pueda pagarse.
+     * Decide si la orden se puede cancelar, y borra el cobro en Khipu cuando
+     * corresponde (ver PendingChargeDeleter): nunca se cancela una orden cuyo
+     * cobro puede estar pagado o seguir vivo en Khipu.
      */
     private function borrarCobroEnKhipu(Order $order): bool
     {
-        $payment = $order->getPayment();
-        if (!$payment || $payment->getMethod() !== 'simplified') {
-            return true;
-        }
-
-        $khipuPaymentId = (string) $payment->getAdditionalInformation('khipu_payment_id');
-        if ($khipuPaymentId === '') {
-            return true;
-        }
-
-        try {
-            $this->refundService->deletePayment($khipuPaymentId);
-            return true;
-        } catch (\Throwable $e) {
-            $httpCode = $e instanceof RefundException ? $e->getHttpCode() : 0;
-            if ($httpCode === 404) {
-                return true;
-            }
-
-            // Cualquier otro error (no solo RefundException) también deja la orden
-            // pendiente: nunca se cancela si no se pudo confirmar el borrado.
-            $this->khipuLogger->error('No se pudo borrar el cobro en Khipu; la orden queda pendiente', [
-                'order' => $order->getIncrementId(),
-                'payment_id' => $khipuPaymentId,
-                'http_code' => $httpCode,
-                'error' => $e->getMessage(),
-            ]);
-            return false;
-        }
+        return PendingChargeDeleter::allowsCancel($this->chargeDeleter->delete($order));
     }
 }

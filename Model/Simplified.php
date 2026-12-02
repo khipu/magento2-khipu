@@ -30,7 +30,7 @@ use Psr\Log\LoggerInterface;
 
 class Simplified extends AbstractMethod
 {
-    const KHIPU_MAGENTO_VERSION = "2.8.0";
+    const KHIPU_MAGENTO_VERSION = "2.8.1";
     const API_VERSION = "3.0";
 
     /**
@@ -118,7 +118,31 @@ class Simplified extends AbstractMethod
 
     public function isAvailable(?CartInterface $quote = null)
     {
-        return parent::isAvailable($quote) && $this->isOfferedInCheckout();
+        return parent::isAvailable($quote) && $this->isOfferedInCheckout() && $this->hasPayableMethod($quote);
+    }
+
+    /**
+     * Con tabla conectada, queda algún medio activo que sirva para el total del
+     * carro (LigoPay y la transferencia normal tienen rango en soles, ver
+     * PaymentMethods::limitOf). Sin carro
+     * o sin tabla no hay nada que filtrar. El navegador aplica la misma regla
+     * fila por fila, porque el total cambia sin recargar el checkout.
+     */
+    private function hasPayableMethod(?CartInterface $quote): bool
+    {
+        if ($quote === null || !$this->methodsTable->isConfigured()) {
+            return true;
+        }
+
+        $moneda = (string) $quote->getQuoteCurrencyCode();
+        $total = $quote->getGrandTotal();
+        foreach ($this->methodsTable->activeMethods() as $fila) {
+            if (!PaymentMethods::outOfRange((string) ($fila['id'] ?? ''), $moneda, $total)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -163,6 +187,69 @@ class Simplified extends AbstractMethod
         $info->setAdditionalInformation(self::INFO_METHOD_TITLE, (string) ($fila['title'] ?? $methodId));
 
         return $this;
+    }
+
+    /**
+     * Además de la validación de Magento, rechaza un medio cuyo rango no
+     * incluye el total (en soles: LigoPay hasta 500, la transferencia normal
+     * sobre 500; ver PaymentMethods::limitOf). La fila ya se
+     * oculta en el checkout; esto cubre un total que cambió después de elegirla
+     * y los checkouts por REST o GraphQL. Magento la llama al fijar el medio en
+     * el carro y de nuevo al crear el pedido, antes de guardarlo.
+     */
+    public function validate()
+    {
+        parent::validate();
+
+        $info = $this->getInfoInstance();
+        $methodId = $info->getAdditionalInformation(self::INFO_METHOD);
+        if (!is_string($methodId) || $methodId === '') {
+            return $this;
+        }
+
+        if ($info instanceof Order\Payment) {
+            $moneda = (string) $info->getOrder()->getOrderCurrencyCode();
+            $total = $info->getOrder()->getGrandTotal();
+        } else {
+            $moneda = (string) $info->getQuote()->getQuoteCurrencyCode();
+            $total = $info->getQuote()->getGrandTotal();
+        }
+
+        if (PaymentMethods::outOfRange($methodId, $moneda, $total)) {
+            $titulo = $info->getAdditionalInformation(self::INFO_METHOD_TITLE);
+            throw new LocalizedException($this->fueraDeRango(
+                is_string($titulo) && $titulo !== '' ? $titulo : $methodId,
+                PaymentMethods::limitOf($methodId),
+                $total
+            ));
+        }
+
+        return $this;
+    }
+
+    /**
+     * Mensaje para un total fuera del rango del medio: nombra el borde que no
+     * cumplió. Cada frase va completa en __() para que se pueda traducir.
+     *
+     * @param array{currency:string,min:?int,min_inclusive:bool,max:?int,max_inclusive:bool} $rango
+     * @param mixed $total
+     */
+    private function fueraDeRango(string $medio, array $rango, $total): \Magento\Framework\Phrase
+    {
+        // Con los dos bordes, el total quedó bajo el mínimo si no supera su
+        // valor; con uno solo, es ese.
+        $bajoElMinimo = $rango['min'] !== null
+            && ($rango['max'] === null || (int) round(((float) $total) * 100) <= $rango['min'] * 100);
+
+        if ($bajoElMinimo) {
+            return $rango['min_inclusive']
+                ? __('%1 solo permite pagos desde %2 %3. Elige otro medio de pago.', $medio, $rango['min'], $rango['currency'])
+                : __('%1 solo permite pagos de más de %2 %3. Elige otro medio de pago.', $medio, $rango['min'], $rango['currency']);
+        }
+
+        return $rango['max_inclusive']
+            ? __('%1 solo permite pagos de hasta %2 %3. Elige otro medio de pago.', $medio, $rango['max'], $rango['currency'])
+            : __('%1 solo permite pagos de menos de %2 %3. Elige otro medio de pago.', $medio, $rango['max'], $rango['currency']);
     }
 
     public function getKhipuRequest(Order $order)
@@ -252,9 +339,16 @@ class Simplified extends AbstractMethod
      *
      * - Pendiente y vigente: se reutiliza (mismo token, mismas URLs).
      * - Ya pagado o en verificación: a la página de éxito, sin crear nada.
-     * - Vencido, borrado (Khipu responde 200 con status "deleted", que la API no
-     *   documenta) o inexistente (4xx): null, se crea otro.
-     * - Khipu no responde: error para reintentar; crear otro podría duplicar.
+     * - Vencido o borrado (Khipu responde 200 con status "deleted", que la API
+     *   no documenta): null, se crea otro.
+     * - No reconocido por esta cuenta (p. ej. se cambiaron las credenciales de la tienda): no se toca
+     *   en Khipu, se suelta la referencia con una nota en el pedido y se crea
+     *   otro.
+     * - No se pudo saber (404, 429, 5xx, sin respuesta, credenciales rechazadas):
+     *   error para reintentar; crear otro podría duplicar.
+     *
+     * Qué significa cada respuesta de error lo decide
+     * RefundService::classifyPaymentError(), por el código HTTP.
      *
      * @return array|null respuesta para el checkout, o null para crear un cobro nuevo
      */
@@ -268,7 +362,23 @@ class Simplified extends AbstractMethod
         try {
             $cobro = $this->refundService->getPayment($paymentId);
         } catch (RefundException $e) {
-            if ($e->getHttpCode() >= 400 && $e->getHttpCode() < 500) {
+            $caso = RefundService::classifyPaymentError($e->getHttpCode());
+            if ($caso === RefundService::PAYMENT_NOT_OURS) {
+                $this->khipuLogger->warning('Esta cuenta de Khipu no reconoce el cobro guardado; se crea otro', [
+                    'order' => $order->getIncrementId(),
+                    'payment_id' => $paymentId,
+                    'http_code' => $e->getHttpCode(),
+                    'error' => $e->getMessage(),
+                ]);
+                $order->getPayment()->unsAdditionalInformation('khipu_payment_id');
+                $order->addCommentToStatusHistory(__(
+                    'Khipu: la cuenta de Khipu configurada no reconoce el cobro %1 guardado en este pedido '
+                    . '(HTTP %2): es de otra cuenta o ya no existe. No se tocó en Khipu y se crea un cobro nuevo.',
+                    $paymentId,
+                    $e->getHttpCode()
+                ));
+                $order->save();
+
                 return null;
             }
             $this->khipuLogger->warning('No se pudo consultar el cobro existente; no se crea otro', [
@@ -319,6 +429,12 @@ class Simplified extends AbstractMethod
      * ya existe en Khipu y FailurePlugin lo necesita para borrarlo si la orden se
      * cancela. Antes se usaba $order->setKhipuPaymentId(), que no se persistía
      * porque sales_order no tiene esa columna.
+     *
+     * payment_url de la respuesta es la URL del medio en el sitio de Khipu: en
+     * redirección el comprador va ahí, y en embebido es el respaldo si el modal
+     * no puede atender el pago (ver khipu-embedded.js). Para los medios que se
+     * crean con medio obligatorio es la payment_url de Khipu, que muestra solo
+     * ese medio; la transferencia normal va a su URL propia, transfer_url.
      */
     public function buildPaymentResponse(Order $order, array $responseData, string $mode)
     {
@@ -326,10 +442,17 @@ class Simplified extends AbstractMethod
         $payment->setAdditionalInformation('khipu_payment_id', $responseData['payment_id']);
         $payment->save();
 
-        $paymentUrl = $responseData['payment_url']
-            ?? $responseData['simplified_transfer_url']
-            ?? $responseData['transfer_url']
-            ?? null;
+        $methodId = $payment->getAdditionalInformation(self::INFO_METHOD);
+        if (is_string($methodId) && PaymentMethods::isRegularTransfer($methodId)) {
+            $paymentUrl = $responseData['transfer_url']
+                ?? $responseData['payment_url']
+                ?? null;
+        } else {
+            $paymentUrl = $responseData['payment_url']
+                ?? $responseData['simplified_transfer_url']
+                ?? $responseData['transfer_url']
+                ?? null;
+        }
 
         if (!$paymentUrl) {
             return ['reason' => 'Khipu no devolvió una URL de pago.', 'status' => false];
@@ -344,10 +467,12 @@ class Simplified extends AbstractMethod
     }
 
     /**
-     * Modo de pago en el checkout según la fila del medio elegido. Solo la
-     * simplificada puede ser embebida, porque KWS solo hace transferencia
-     * simplificada, y el modal se abre solo si la cuenta todavía la tiene. En
-     * cualquier otro caso se redirige a payment_url.
+     * Modo de pago en el checkout según la fila del medio elegido. Pueden ser
+     * embebidos los medios de Khipu Web (transferencia simplificada, LigoPay y
+     * NAVE) cuya fila esté en "Embebido", y el modal se abre solo si la cuenta
+     * todavía tiene ese medio. La transferencia normal no está en Khipu Web:
+     * redirige siempre, aunque la tabla guardada diga otra cosa. En redirección
+     * se va a la URL del medio (ver buildPaymentResponse).
      */
     public function resolveMode(?string $methodId): string
     {
@@ -357,37 +482,44 @@ class Simplified extends AbstractMethod
 
         $fila = $this->activeRow($methodId);
         if ($fila === null
-            || $methodId !== PaymentMethods::SIMPLIFIED_TRANSFER
+            || !PaymentMethods::opensInKhipuWeb($methodId)
             || ($fila['mode'] ?? null) !== self::MODE_EMBEDDED
         ) {
             return self::MODE_REDIRECT;
         }
 
-        return $this->paymentMethods->hasSimplifiedTransfer() ? self::MODE_EMBEDDED : self::MODE_REDIRECT;
+        return $this->paymentMethods->hasMethod($methodId) ? self::MODE_EMBEDDED : self::MODE_REDIRECT;
     }
 
     /**
      * Medio con que se restringe el cobro en Khipu (mandatory_payment_method).
      *
-     * - Embebido: nunca se restringe (no está probado que el modal lo soporte).
-     * - Fila de simplificada en "Embebido" que cayó a redirección porque la
-     *   cuenta perdió la simplificada: sin restricción, como en 2.7.0.
-     * - Sin medio elegido (pedidos de 2.7.x) o medio que ya no está activo:
-     *   simplificada sin restricción.
-     * - Cualquier otro caso: el medio elegido.
+     * Va un solo medio: la API no acepta combinaciones. Con él, Khipu Web abre
+     * directo los bancos (simplificada) o el QR (LigoPay, NAVE), y la página de
+     * Khipu en redirección muestra solo ese medio.
+     *
+     * - Sin medio elegido (botón único, pedidos de 2.7.x) o medio que ya no
+     *   está activo: sin restricción.
+     * - Transferencia normal (siempre en redirección): sin restricción. Con el
+     *   medio obligatorio, Khipu deja sin medios para pagar un cobro de 500 PEN
+     *   o menos (visto con la cuenta de Perú); sin él se paga desde transfer_url.
+     *   En soles ese medio solo se ofrece sobre 500 (PaymentMethods::limitOf):
+     *   bajo eso Khipu abre LigoPay aunque se pida la transferencia normal.
+     * - Fila en "Embebido" que cayó a redirección porque la cuenta perdió el
+     *   medio (o no se pudo consultar): sin restricción, como en 2.7.0.
+     * - Cualquier otro caso, embebido o redirección: el medio elegido.
      */
     public function mandatoryPaymentMethod(?string $methodId, string $mode): ?string
     {
-        if ($mode === self::MODE_EMBEDDED) {
-            return null;
-        }
-
         $fila = $this->activeRow($methodId);
-        if ($fila === null) {
+        if ($fila === null || PaymentMethods::isRegularTransfer($methodId)) {
             return null;
         }
 
-        if ($methodId === PaymentMethods::SIMPLIFIED_TRANSFER && ($fila['mode'] ?? null) === self::MODE_EMBEDDED) {
+        if ($mode !== self::MODE_EMBEDDED
+            && PaymentMethods::opensInKhipuWeb($methodId)
+            && ($fila['mode'] ?? null) === self::MODE_EMBEDDED
+        ) {
             return null;
         }
 
@@ -397,6 +529,8 @@ class Simplified extends AbstractMethod
     /**
      * Botón único sin tabla: respeta el switch "Pago embebido" que la tienda
      * tenía en 2.7.x (sigue guardado aunque el campo ya no se vea en el admin).
+     * No hay medio elegido, así que el cobro va sin medio obligatorio y el modal
+     * se abre solo si la cuenta tiene transferencia simplificada, como en 2.7.x.
      */
     private function legacyMode(): string
     {

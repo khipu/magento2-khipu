@@ -6,6 +6,7 @@
     <type name="Khipu\Payment\Controller\Payment\Callback">
         <arguments>
             <argument name="orderSender" xsi:type="object">Magento\Sales\Model\Order\Email\Sender\OrderSender</argument>
+            <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>
         </arguments>
     </type>
     <type name="Khipu\Payment\Model\Refund\Service">
@@ -58,6 +59,16 @@
         </arguments>
     </type>
     <type name="Khipu\Payment\Plugin\Checkout\Controller\Onepage\FailurePlugin">
+        <arguments>
+            <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>
+        </arguments>
+    </type>
+    <type name="Khipu\Payment\Model\PendingChargeDeleter">
+        <arguments>
+            <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>
+        </arguments>
+    </type>
+    <type name="Khipu\Payment\Observer\DeleteChargeOnCancel">
         <arguments>
             <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>
         </arguments>

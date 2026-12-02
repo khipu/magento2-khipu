@@ -9,15 +9,16 @@ use PHPUnit\Framework\TestCase;
 
 class ConfigProviderTest extends TestCase
 {
-    private function providerCon(array $activos): ConfigProvider
+    private function providerCon(array $activos, bool $conectada = true): ConfigProvider
     {
         $tabla = $this->createMock(MethodsTable::class);
         $tabla->method('activeMethods')->willReturn($activos);
+        $tabla->method('isConfigured')->willReturn($conectada);
 
         return new ConfigProvider($tabla);
     }
 
-    public function testExponeSoloIdYTituloDeLosActivosEnOrden(): void
+    public function testExponeIdTituloYTopeDeLosActivosEnOrden(): void
     {
         $provider = $this->providerCon([
             [
@@ -41,9 +42,25 @@ class ConfigProviderTest extends TestCase
         $this->assertSame(
             ['payment' => ['khipu' => ['methods' => [
                 ['id' => 'SIMPLIFIED_TRANSFER', 'title' => 'Khipu - Transferencia simplificada'],
-                ['id' => 'LIGOPAY', 'title' => 'Khipu - QR'],
-            ]]]],
+                // LigoPay lleva su rango: el navegador oculta la fila cuando el total queda fuera.
+                ['id' => 'LIGOPAY', 'title' => 'Khipu - QR', 'limit' => [
+                    'currency' => 'PEN', 'min' => null, 'min_inclusive' => true, 'max' => 500, 'max_inclusive' => true,
+                ]],
+            ], 'configured' => true]]],
             $provider->getConfig()
+        );
+    }
+
+    /** La transferencia normal lleva su mínimo en soles: el navegador la oculta con 500 PEN o menos. */
+    public function testLaTransferenciaNormalLlevaSuRango(): void
+    {
+        $provider = $this->providerCon([
+            ['id' => 'REGULAR_TRANSFER', 'active' => true, 'title' => 'Transferencia normal', 'mode' => 'redirect'],
+        ]);
+
+        $this->assertSame(
+            ['currency' => 'PEN', 'min' => 500, 'min_inclusive' => false, 'max' => null, 'max_inclusive' => true],
+            $provider->getConfig()['payment']['khipu']['methods'][0]['limit']
         );
     }
 
@@ -61,11 +78,21 @@ class ConfigProviderTest extends TestCase
         );
     }
 
+    /** Tabla conectada sin medios activos: el navegador no debe caer al botón único. */
     public function testSinMediosEntregaListaVacia(): void
     {
         $this->assertSame(
-            ['payment' => ['khipu' => ['methods' => []]]],
+            ['payment' => ['khipu' => ['methods' => [], 'configured' => true]]],
             $this->providerCon([])->getConfig()
+        );
+    }
+
+    /** Sin tabla (recién actualizado desde 2.7.x): el navegador muestra el botón único. */
+    public function testSinTablaConectadaLoInforma(): void
+    {
+        $this->assertSame(
+            ['payment' => ['khipu' => ['methods' => [], 'configured' => false]]],
+            $this->providerCon([], false)->getConfig()
         );
     }
 }

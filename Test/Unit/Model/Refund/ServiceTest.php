@@ -391,6 +391,101 @@ class ServiceTest extends TestCase
         $this->service->getPayment('hwfx0sgbgcbt');
     }
 
+    // ------------------------------------------------------------------
+    // classifyPaymentError(): qué significa que la consulta de un cobro falle
+    // ------------------------------------------------------------------
+
+    /** @dataProvider codigosHttp */
+    public function testClasificaElErrorDeLaConsultaPorElCodigoHttp(int $codigo, string $esperado): void
+    {
+        $this->assertSame($esperado, Service::classifyPaymentError($codigo));
+    }
+
+    public static function codigosHttp(): array
+    {
+        return [
+            '404: no dice nada del cobro (ruta, proxy); Khipu usa 400 para un id inexistente' => [404, Service::PAYMENT_UNKNOWN],
+            '400: esta cuenta no lo reconoce' => [400, Service::PAYMENT_NOT_OURS],
+            '401: credenciales rechazadas, no se sabe' => [401, Service::PAYMENT_UNKNOWN],
+            '403: credenciales rechazadas, no se sabe' => [403, Service::PAYMENT_UNKNOWN],
+            '429: demasiadas solicitudes' => [429, Service::PAYMENT_UNKNOWN],
+            '500' => [500, Service::PAYMENT_UNKNOWN],
+            '503' => [503, Service::PAYMENT_UNKNOWN],
+            '0: sin respuesta (red, timeout)' => [0, Service::PAYMENT_UNKNOWN],
+            '200 que no trae un cobro' => [200, Service::PAYMENT_UNKNOWN],
+            '409 u otro 4xx' => [409, Service::PAYMENT_UNKNOWN],
+        ];
+    }
+
+    /**
+     * Confirmado por Khipu: solo el 400 significa "cobro de otra cuenta" (o id
+     * inexistente); el 403 es API key rechazada y Khipu no responde 401. La
+     * lista vive en Service::NOT_OURS_HTTP_CODES; este test fija su valor y
+     * muestra por qué no se amplía.
+     */
+    public function testLaListaDeCodigosDeCobroAjenoEsElUnicoInterruptor(): void
+    {
+        $this->assertSame([400], Service::NOT_OURS_HTTP_CODES);
+
+        // Con la lista de hoy.
+        $this->assertSame(Service::PAYMENT_UNKNOWN, Service::classifyPaymentError(401));
+        $this->assertSame(Service::PAYMENT_UNKNOWN, Service::classifyPaymentError(403));
+
+        // Con [400, 401, 403].
+        $amplia = [400, 401, 403];
+        $this->assertSame(Service::PAYMENT_NOT_OURS, Service::classifyPaymentError(400, $amplia));
+        $this->assertSame(Service::PAYMENT_NOT_OURS, Service::classifyPaymentError(401, $amplia));
+        $this->assertSame(Service::PAYMENT_NOT_OURS, Service::classifyPaymentError(403, $amplia));
+        // Lo demás no cambia.
+        $this->assertSame(Service::PAYMENT_UNKNOWN, Service::classifyPaymentError(404, $amplia));
+        $this->assertSame(Service::PAYMENT_UNKNOWN, Service::classifyPaymentError(429, $amplia));
+        $this->assertSame(Service::PAYMENT_UNKNOWN, Service::classifyPaymentError(0, $amplia));
+    }
+
+    /**
+     * El cuerpo de un error nunca se lee como estado del cobro: un 400 cuyo JSON
+     * trae "status" lanza con el código HTTP, no devuelve un cobro "en curso".
+     *
+     * @dataProvider erroresConStatusEnElCuerpo
+     */
+    public function testUnErrorCuyoCuerpoTraeStatusNoSeLeeComoCobro(int $codigo, string $cuerpo): void
+    {
+        $this->http->method('getStatus')->willReturn($codigo);
+        $this->http->method('getBody')->willReturn($cuerpo);
+
+        try {
+            $this->service->getPayment('hwfx0sgbgcbt');
+            $this->fail('Debía lanzar');
+        } catch (RefundException $e) {
+            $this->assertSame($codigo, $e->getHttpCode());
+        }
+    }
+
+    public static function erroresConStatusEnElCuerpo(): array
+    {
+        return [
+            '400 con status numérico' => [400, '{"status":400,"message":"Error de validación"}'],
+            '401' => [401, '{"status":401,"message":"Unauthorized"}'],
+            '403' => [403, '{"status":403,"message":"Forbidden"}'],
+            '429' => [429, '{"status":429,"message":"Too Many Requests"}'],
+            '500 con status de texto' => [500, '{"status":"verifying","payment_id":"hwfx0sgbgcbt"}'],
+        ];
+    }
+
+    /** Un 200 cuyo cuerpo es un error (proxy, WAF) tampoco es un cobro: lanza, y se clasifica como "no se sabe". */
+    public function testUn200ConCuerpoDeErrorNoEsUnCobro(): void
+    {
+        $this->http->method('getStatus')->willReturn(200);
+        $this->http->method('getBody')->willReturn('{"status":400,"message":"Error de validación"}');
+
+        try {
+            $this->service->getPayment('hwfx0sgbgcbt');
+            $this->fail('Debía lanzar');
+        } catch (RefundException $e) {
+            $this->assertSame(Service::PAYMENT_UNKNOWN, Service::classifyPaymentError($e->getHttpCode()));
+        }
+    }
+
     /** Khipu responde 400 ("Error de validación") a un cobro que no existe. */
     public function testGetPaymentDeUnCobroInexistenteLanzaConElCodigo(): void
     {
