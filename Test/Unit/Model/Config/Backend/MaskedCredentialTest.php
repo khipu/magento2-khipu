@@ -48,7 +48,7 @@ class MaskedCredentialTest extends TestCase
         ];
     }
 
-    /** Un valor nuevo se guarda tal cual, en plano (sin cifrar). @dataProvider nuevos */
+    /** Un valor nuevo reemplaza al guardado. @dataProvider nuevos */
     public function testValorNuevoSeGuardaTalCual(string $valor): void
     {
         $campo = $this->guardar($valor);
