@@ -12,15 +12,17 @@
                     <label>Enabled</label>
                     <source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
                 </field>
-                <field id="api_key" translate="label" type="text" sortOrder="3" showInDefault="1" showInWebsite="1" showInStore="0">
+                <field id="api_key" translate="label" type="Khipu\Payment\Block\Adminhtml\System\Config\Form\Element\MaskedCredential" sortOrder="3" showInDefault="1" showInWebsite="1" showInStore="0">
                     <label>API Key</label>
+                    <backend_model>Khipu\Payment\Model\Config\Backend\MaskedCredential</backend_model>
                 </field>
                 <field id="merchant_id" translate="label" type="text" sortOrder="4" showInDefault="1" showInWebsite="1" showInStore="0">
                     <label>Merchant_ID</label>
                 </field>
 
-                <field id="merchant_secret" translate="label" type="text" sortOrder="5" showInDefault="1" showInWebsite="1" showInStore="0">
+                <field id="merchant_secret" translate="label" type="Khipu\Payment\Block\Adminhtml\System\Config\Form\Element\MaskedCredential" sortOrder="5" showInDefault="1" showInWebsite="1" showInStore="0">
                     <label>Secret</label>
+                    <backend_model>Khipu\Payment\Model\Config\Backend\MaskedCredential</backend_model>
                 </field>
                 <field id="connect" sortOrder="6" showInDefault="1" showInWebsite="0" showInStore="0">
                     <label></label>

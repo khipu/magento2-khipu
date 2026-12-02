@@ -54,13 +54,14 @@ class Callback extends Action implements CsrfAwareActionInterface
      * Únicos campos de la notificación que se guardan en la transacción de
      * captura (khipu_raw_notification): datos del cobro, el medio y el banco.
      * Es una lista permitida: los datos del pagador (nombre, correo, RUT/DNI,
-     * cuenta), el usuario responsable, el asunto y cuerpo, el token `custom` y
+     * cuenta), el usuario responsable, el asunto y cuerpo, el token `custom`, el
+     * enlace al recibo (`receipt_url`, la página de Khipu muestra al pagador) y
      * cualquier campo que Khipu agregue más adelante no se guardan.
      * Minimización, Ley 21.719.
      */
     public const STORED_FIELDS = [
         'payment_id', 'receiver_id', 'transaction_id', 'amount', 'discount', 'currency',
-        'payment_method', 'bank', 'bank_id', 'receipt_url', 'conciliation_date',
+        'payment_method', 'bank', 'bank_id', 'conciliation_date',
         'out_of_date_conciliation',
     ];
 

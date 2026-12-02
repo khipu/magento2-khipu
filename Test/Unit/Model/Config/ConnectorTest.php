@@ -147,4 +147,72 @@ class ConnectorTest extends TestCase
             'sin valor guardado' => [null, 'embedded'],
         ];
     }
+
+    /** Credenciales guardadas en default (donde guarda «Conectar»). */
+    private function guardadas(?string $apiKey, ?string $secret): void
+    {
+        $this->scopeConfig->method('getValue')->willReturnCallback(static fn($path) => match ($path) {
+            'payment/simplified/api_key' => $apiKey,
+            'payment/simplified/merchant_secret' => $secret,
+            default => null,
+        });
+    }
+
+    public static function sinTocar(): array
+    {
+        return ['enmascaradas' => ['******', '******'], 'vacías' => ['', '  '], 'una y una' => ['******', '']];
+    }
+
+    /**
+     * El panel muestra la API Key y el Secret como "******": «Conectar» usa las
+     * guardadas y no las reescribe.
+     *
+     * @dataProvider sinTocar
+     */
+    public function testEnmascaradasOVaciasUsanLasGuardadasYNoLasReescriben(string $apiKey, string $secret): void
+    {
+        $this->guardadas('key-guardada', 'sec-guardado');
+        $this->service->expects($this->once())->method('getPaymentMethods')
+            ->with('505127', 10, 'key-guardada')->willReturn([]);
+        $this->merger->method('merge')->willReturn(['methods' => []]);
+        $guardados = [];
+        $this->writer->method('save')->willReturnCallback(function ($path, $value) use (&$guardados) {
+            $guardados[$path] = $value;
+        });
+
+        $this->crear()->connect($apiKey, '505127', $secret);
+
+        $this->assertSame(['payment/simplified/merchant_id' => '505127'], $guardados);
+    }
+
+    /** Una credencial nueva se usa y se guarda en plano; la otra, enmascarada, queda como estaba. */
+    public function testCredencialNuevaSeUsaYSeGuarda(): void
+    {
+        $this->guardadas('key-guardada', 'sec-guardado');
+        $this->service->expects($this->once())->method('getPaymentMethods')
+            ->with('505127', 10, 'key-nueva')->willReturn([]);
+        $this->merger->method('merge')->willReturn(['methods' => []]);
+        $guardados = [];
+        $this->writer->method('save')->willReturnCallback(function ($path, $value) use (&$guardados) {
+            $guardados[$path] = $value;
+        });
+
+        $this->crear()->connect(' key-nueva ', '505127', '******');
+
+        $this->assertSame([
+            'payment/simplified/api_key' => 'key-nueva',
+            'payment/simplified/merchant_id' => '505127',
+        ], $guardados);
+    }
+
+    /** Enmascarada sin nada guardado: falta la credencial, no se manda "******" a Khipu. */
+    public function testEnmascaradaSinGuardadaPideLasCredenciales(): void
+    {
+        $this->guardadas(null, 'sec-guardado');
+        $this->service->expects($this->never())->method('getPaymentMethods');
+        $this->writer->expects($this->never())->method('save');
+
+        $this->expectExceptionMessage('Ingresa la API Key, el Merchant_ID y el Secret antes de conectar.');
+        $this->crear()->connect('******', '505127', '******');
+    }
 }

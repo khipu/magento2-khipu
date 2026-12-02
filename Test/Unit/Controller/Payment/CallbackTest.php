@@ -649,7 +649,8 @@ class CallbackTest extends TestCase
                         return false;
                     }
                 }
-                return $guardada['payment_id'] === 'q3prvfhnazc9'
+                return !array_key_exists('receipt_url', $guardada)
+                    && $guardada['payment_id'] === 'q3prvfhnazc9'
                     && $guardada['amount'] === '1.00'
                     && $guardada['currency'] === 'PEN'
                     && $guardada['payment_method'] === 'ligopay'
