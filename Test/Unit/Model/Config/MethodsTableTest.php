@@ -67,6 +67,22 @@ class MethodsTableTest extends TestCase
         $this->assertNull($t->findActive('LIGOPAY'));
     }
 
+    /**
+     * Medio que la cuenta ganó y el comercio no habilitó (fila nueva e inactiva):
+     * no llega al checkout (activeMethods alimenta ConfigProvider) ni se acepta
+     * forzado por una petición directa (Simplified::assignData usa findActive).
+     */
+    public function testMedioNuevoSinHabilitarNoSeOfreceNiSeAcepta(): void
+    {
+        $tabla = $this->tabla();
+        $tabla['methods'][] = ['id' => 'NAVE', 'name' => 'N', 'logo_url' => 'l', 'active' => false,
+            'title' => 'Pago por QR', 'mode' => 'embedded', 'new' => true];
+        $t = $this->crear(json_encode($tabla));
+
+        $this->assertNotContains('NAVE', array_column($t->activeMethods(), 'id'));
+        $this->assertNull($t->findActive('NAVE'));
+    }
+
     public function testUnaTablaGuardadaConLaSimplificadaAlFinalSeLeeConEllaPrimero(): void
     {
         $tabla = $this->tabla();

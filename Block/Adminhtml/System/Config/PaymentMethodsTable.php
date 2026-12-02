@@ -59,6 +59,16 @@ class PaymentMethodsTable extends Field
             && trim((string)($tabla['merchant_id'] ?? '')) !== $this->getMerchantIdConfigurado();
     }
 
+    /**
+     * Si la fila puede ir en modo embebido: los medios de Khipu Web
+     * (transferencia simplificada, LigoPay y NAVE). La transferencia normal
+     * siempre redirige y no tiene switch.
+     */
+    public function admiteEmbebido(array $fila): bool
+    {
+        return MethodsTableMerger::admiteEmbebido((string)($fila['id'] ?? ''));
+    }
+
     /** Nombre legible del medio (Khipu manda el id como name). */
     public function getNombreMedio(array $fila): string
     {

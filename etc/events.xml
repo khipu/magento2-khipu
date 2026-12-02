@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:framework:Event/etc/events.xsd">
+    <!-- Al cancelar un pedido de Khipu (panel, API, regreso sin pagar), borra su cobro pendiente. -->
+    <event name="order_cancel_after">
+        <observer name="khipu_delete_charge_on_cancel" instance="Khipu\Payment\Observer\DeleteChargeOnCancel" />
+    </event>
+</config>

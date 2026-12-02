@@ -5,12 +5,17 @@
  */
 $tabla = $block->getTabla();
 $nombre = $block->getFieldName();
+$nuevaFlag = \Khipu\Payment\Model\Config\MethodsTableMerger::NEW_FLAG;
+$esNueva = static fn(array $fila): bool => ($fila[$nuevaFlag] ?? false) === true;
 ?>
 <?php if ($tabla === null): ?>
     <p class="note"><span><?= $escaper->escapeHtml(__('Aprieta «Conectar» para traer los medios de pago de tu cuenta Khipu.')) ?></span></p>
 <?php else: ?>
     <?php if ($block->merchantCambio($tabla)): ?>
         <p class="message message-warning"><?= $escaper->escapeHtml(__('El Merchant_ID cambió desde la última conexión. Aprieta «Conectar» para actualizar los medios; mientras tanto Khipu no aparece en el checkout.')) ?></p>
+    <?php endif; ?>
+    <?php if (array_filter((array)$tabla['methods'], static fn($fila) => is_array($fila) && $esNueva($fila))): ?>
+        <p class="message message-notice" data-role="khipu-aviso-nuevos"><?= $escaper->escapeHtml(__('Khipu habilitó medios de pago nuevos en tu cuenta. No se muestran en el checkout hasta que los actives aquí y guardes.')) ?></p>
     <?php endif; ?>
     <table class="admin__table-secondary" id="khipu-payment-methods">
         <thead>
@@ -30,9 +35,12 @@ $nombre = $block->getFieldName();
             $modo = (string)($fila['mode'] ?? 'redirect');
             $bloqueado = $activo ? '' : ' disabled="disabled"';
             ?>
-            <tr data-role="khipu-fila">
+            <tr data-role="khipu-fila"<?= $esNueva($fila) ? ' data-nuevo="1"' : '' ?>>
                 <td>
                     <?= $escaper->escapeHtml($block->getNombreMedio($fila)) ?>
+                    <?php if ($esNueva($fila)): ?>
+                        <br><span class="grid-severity-notice" data-role="khipu-nuevo"><span><?= $escaper->escapeHtml(__('Nuevo, sin habilitar')) ?></span></span>
+                    <?php endif; ?>
                 </td>
                 <td>
                     <?php // El hidden siempre se envía: un checkbox apagado no viaja en el POST. ?>
@@ -54,7 +62,7 @@ $nombre = $block->getFieldName();
                            value="<?= $escaper->escapeHtmlAttr((string)($fila['title'] ?? '')) ?>"<?= $bloqueado ?>>
                 </td>
                 <td>
-                    <?php if ($id === 'SIMPLIFIED_TRANSFER'): ?>
+                    <?php if ($block->admiteEmbebido($fila)): ?>
                         <?php // Bloqueados, ni el hidden ni el checkbox viajan y el modo guardado se conserva. ?>
                         <input type="hidden" data-role="khipu-bloqueable"
                                name="<?= $escaper->escapeHtmlAttr($base . '[mode]') ?>" value="redirect"<?= $bloqueado ?>>
@@ -69,13 +77,14 @@ $nombre = $block->getFieldName();
                             </label>
                         </div>
                     <?php else: ?>
-                        <span class="note"><?= $escaper->escapeHtml(__('No disponible')) ?></span>
+                        <span class="note"><?= $escaper->escapeHtml(__('Siempre redirige')) ?></span>
                     <?php endif; ?>
                 </td>
             </tr>
         <?php endforeach; ?>
         </tbody>
     </table>
+    <p class="note"><span><?= $escaper->escapeHtml(__('Embebido abre Khipu dentro de tu tienda, sin salir del checkout. En redirección el comprador paga en el sitio de Khipu. Embebido no funciona para «Transferencia normal»: ese medio de pago siempre va por redirección.')) ?></span></p>
     <p class="note"><span><?= $escaper->escapeHtml(__('En el checkout cada medio se muestra como «Khipu - Nombre del medio».')) ?></span></p>
     <p class="note"><span><?= $escaper->escapeHtml(__(
         'Última consulta a Khipu: %1 · %2 medios',

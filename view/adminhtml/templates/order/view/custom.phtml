@@ -1,3 +1,12 @@
+<?php
+/**
+ * Datos del pago de Khipu en la vista del pedido. Se escapan: los pedidos de
+ * 2.8.0 y anteriores guardaron en el historial datos que vienen del pagador
+ * (nombre, correo), y sin escapar un nombre con HTML se ejecutaría en el admin.
+ *
+ * @var \Magento\Framework\View\Element\Template $block
+ */
+?>
 <section class="admin__page-section">
     <div class="admin__page-section-content">
         <?php if ($paymentInformation = $block->getData('payment_information')): ?>
@@ -19,8 +28,8 @@
                             }
                     ?>
                         <tr>
-                            <th style="width: 30%;"><?php echo $label; ?></th>
-                            <td><?php echo $value; ?></td>
+                            <th style="width: 30%;"><?= $block->escapeHtml($label) ?></th>
+                            <td><?= $block->escapeHtml($value) ?></td>
                         </tr>
                     <?php endforeach; ?>
                 </table>

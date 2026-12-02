@@ -30,6 +30,25 @@ class Service
 
     private const API_KEY_PATH = 'payment/simplified/api_key';
 
+    /** Qué significa que Khipu no entregue un cobro guardado (ver classifyPaymentError). */
+    public const PAYMENT_NOT_OURS = 'not_ours';
+    public const PAYMENT_UNKNOWN = 'unknown';
+
+    /**
+     * Códigos HTTP que se leen como "este cobro no es de la cuenta configurada"
+     * (p. ej. se cambiaron las credenciales de la tienda). Confirmado por Khipu
+     * (anotado el 2026-12-01) para GET /v3/payments/{id}: un cobro de otro comercio responde
+     * siempre 400, y un id que no existe también 400. El cuerpo no trae un código
+     * que los separe, solo `field: id` y un `message`; el texto de `message` no
+     * se usa para decidir. Para la tienda los dos casos son lo mismo: estas
+     * credenciales no ven ese cobro, así que no puede cobrarse aquí.
+     *
+     * El 403 NO va aquí: según Khipu significa API key ausente, inválida o no
+     * verificable, y eso pasa igual con un cobro que sí es nuestro y sigue
+     * pagable; se trata como "no se sabe". Khipu no responde 401 en esta API.
+     */
+    public const NOT_OURS_HTTP_CODES = [400];
+
     private ClientInterface $http;
     private ScopeConfigInterface $scopeConfig;
 
@@ -82,10 +101,34 @@ class Service
     }
 
     /**
+     * Qué hacer cuando la consulta de un cobro guardado (getPayment) falla. Se
+     * decide solo por el código HTTP; el cuerpo de un error nunca se lee como
+     * estado del cobro. Lo usan la reutilización del cobro (Simplified) y la
+     * cancelación (FailurePlugin), para que las dos lean lo mismo.
+     *
+     * - PAYMENT_NOT_OURS (NOT_OURS_HTTP_CODES): estas credenciales no ven el
+     *   cobro (es de otra cuenta, o el id no existe). No se toca en Khipu y se
+     *   suelta la referencia guardada.
+     * - PAYMENT_UNKNOWN (todo lo demás: 403 = API key rechazada, 404, 429, 5xx,
+     *   sin respuesta, o un 200 que no trae un cobro): no se sabe si el cobro
+     *   sigue vivo. No se crea otro ni se cancela nada.
+     *
+     * El 404 no dice nada del cobro: Khipu confirmó que un cobro inexistente
+     * responde 400 y uno borrado responde 200 con status "deleted", así que un
+     * 404 viene de otra parte (una ruta, un proxy).
+     *
+     * @param int[] $notOursCodes solo para mostrar en un test qué pasaría con otra lista; el código real no lo pasa
+     */
+    public static function classifyPaymentError(int $httpCode, array $notOursCodes = self::NOT_OURS_HTTP_CODES): string
+    {
+        return in_array($httpCode, $notOursCodes, true) ? self::PAYMENT_NOT_OURS : self::PAYMENT_UNKNOWN;
+    }
+
+    /**
      * GET /v3/payments/{id}
      *
-     * Un cobro que no existe (o que se borró) responde 4xx: se lanza con ese
-     * código para que el llamador lo distinga de una falla de red (código 0).
+     * Cualquier respuesta que no sea un 200 con un cobro se lanza con su código
+     * HTTP (0 = sin respuesta); classifyPaymentError() dice qué significa.
      *
      * @throws RefundException
      */
@@ -102,8 +145,9 @@ class Service
      * DELETE /v3/payments/{id}
      *
      * Khipu solo borra cobros pendientes. Cualquier respuesta fuera de 2xx se
-     * lanza con su código HTTP: el llamador distingue un 404 (el cobro ya no
-     * existe) de una negativa (el cobro ya está pagado o en verificación).
+     * lanza con su código HTTP: el llamador solo da el cobro por borrado con un 2xx.
+     * Khipu responde 400 si el cobro ya está pagado, ya estaba borrado, no
+     * existe o es de otra cuenta.
      *
      * @throws RefundException
      */
