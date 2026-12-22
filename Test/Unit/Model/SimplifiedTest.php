@@ -1443,6 +1443,66 @@ class SimplifiedTest extends TestCase
         return ['cobra con otra API Key' => [false, true], 'cobra con la marcada' => [true, false]];
     }
 
+    /**
+     * Lo mismo con la huella real, sin simular la comparación: la marca es del
+     * par Merchant_ID + API Key del alcance por defecto, y cada tienda se
+     * compara con el par con que cobra.
+     *
+     * @dataProvider paresConQueCobraLaTienda
+     */
+    public function testLaMarcaSeComparaConElParConQueCobraLaTienda(
+        string $merchantId,
+        string $apiKey,
+        bool $seOfrece
+    ): void {
+        $this->checkoutCon([$this->fila('SIMPLIFIED_TRANSFER', Simplified::MODE_EMBEDDED)]);
+        $this->configuracion([
+            'payment/simplified/active' => '1',
+            'payment/simplified/api_key' => $apiKey,
+            'payment/simplified/merchant_id' => $merchantId,
+        ]);
+        $this->inyectar('credentialState', $this->estadoConElParPorDefectoMarcado('505127', 'KEY-DEFAULT'));
+
+        $this->assertSame($seOfrece, $this->method->isAvailable($this->carro('PEN', 100)));
+    }
+
+    public static function paresConQueCobraLaTienda(): array
+    {
+        return [
+            'hereda el par por defecto: se apaga' => ['505127', 'KEY-DEFAULT', false],
+            'API Key propia: sigue ofreciendo' => ['505127', 'KEY-DEL-SITIO', true],
+            // Comportamiento actual: con otro Merchant_ID la huella no calza,
+            // aunque la API Key sea la marcada.
+            'solo cambia el Merchant_ID: sigue ofreciendo' => ['999999', 'KEY-DEFAULT', true],
+        ];
+    }
+
+    /** CredentialState real, con la marca puesta para el par del alcance por defecto. */
+    private function estadoConElParPorDefectoMarcado(string $merchantId, string $apiKey): CredentialState
+    {
+        $marca = ['ts' => 1, 'code' => 403, 'endpoint' => 'POST /v3/payments',
+            'fp' => CredentialState::fingerprint($merchantId, $apiKey)];
+        $flags = $this->createMock(\Magento\Framework\FlagManager::class);
+        $flags->method('getFlagData')->willReturnCallback(
+            static fn($codigo) => $codigo === CredentialState::API_KEY_FLAG ? $marca : null
+        );
+        $flags->expects($this->never())->method('deleteFlag');
+        $porDefecto = $this->createMock(ScopeConfigInterface::class);
+        $porDefecto->method('getValue')->willReturnCallback(static fn($path) => [
+            'payment/simplified/merchant_id' => $merchantId,
+            'payment/simplified/api_key' => $apiKey,
+        ][$path] ?? null);
+
+        return new CredentialState(
+            $flags,
+            $porDefecto,
+            $this->createMock(\Magento\Framework\Notification\NotifierInterface::class),
+            $this->createMock(\Magento\Framework\Lock\LockManagerInterface::class),
+            $this->createMock(\Khipu\Payment\Model\Credentials\RejectionMailer::class),
+            $this->createMock(LoggerInterface::class)
+        );
+    }
+
     /** Sin tabla (botón único) también se oculta. */
     public function testConLaApiKeyRechazadaYSinTablaKhipuNoSeOfrece(): void
     {
