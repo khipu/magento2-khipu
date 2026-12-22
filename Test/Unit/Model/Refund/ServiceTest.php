@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Khipu\Payment\Test\Unit\Model\Refund;
 
+use Khipu\Payment\Model\Credentials\CredentialState;
 use Khipu\Payment\Model\Refund\RefundException;
 use Khipu\Payment\Model\Refund\Service;
 use Magento\Framework\App\Config\ScopeConfigInterface;
@@ -12,6 +13,9 @@ use PHPUnit\Framework\TestCase;
 
 class ServiceTest extends TestCase
 {
+    /** @var CredentialState&\PHPUnit\Framework\MockObject\MockObject */
+    private $credenciales;
+
     private ClientInterface&MockObject $http;
     private Service $service;
 
@@ -22,7 +26,8 @@ class ServiceTest extends TestCase
         $scopeConfig = $this->createMock(ScopeConfigInterface::class);
         $scopeConfig->method('getValue')->willReturn('LA-API-KEY');
 
-        $this->service = new Service($this->http, $scopeConfig);
+        $this->credenciales = $this->createMock(CredentialState::class);
+        $this->service = new Service($this->http, $scopeConfig, $this->credenciales);
     }
 
     /** Respuesta 200 completa del endpoint de reversas, tal como la manda Khipu. */
@@ -557,5 +562,249 @@ class ServiceTest extends TestCase
         $this->http->method('getBody')->willReturn('{"paymentMethods":[]}');
 
         $this->service->getPaymentMethods('505127', 10);
+    }
+
+    /** Service con API Key y Merchant_ID configurados, y el estado de credenciales simulado. */
+    private function serviceConCredenciales(bool $esLaConfigurada = true): Service
+    {
+        $scopeConfig = $this->createMock(ScopeConfigInterface::class);
+        $scopeConfig->method('getValue')->willReturnCallback(static fn($p) => match ($p) {
+            'payment/simplified/api_key' => 'KEY-1',
+            'payment/simplified/merchant_id' => '505127',
+            default => null,
+        });
+        $this->credenciales->method('isConfiguredKey')->willReturn($esLaConfigurada);
+
+        return new Service($this->http, $scopeConfig, $this->credenciales);
+    }
+
+    /**
+     * Un solo 403 no cuenta: también la consulta de medios se confirma con una
+     * segunda consulta. Fuera del panel, el rechazo confirmado se anota y no
+     * deja la marca en el momento.
+     */
+    public function testConsultaDeMediosCon403VacioSeConfirmaYSeAnota(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('');
+        $this->http->expects($this->exactly(2))->method('get');
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->once())->method('noteRejection')->with(
+            403,
+            'GET /v3/merchants/{id}/paymentMethods',
+            CredentialState::fingerprint('505127', 'KEY-1')
+        );
+
+        $this->expectException(RefundException::class);
+        $this->serviceConCredenciales()->getPaymentMethods('505127', 10);
+    }
+
+    public function testOtraLlamadaCon403SeConfirmaConUnaConsultaDeMedios(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('');
+        $urls = [];
+        $this->http->method('get')->willReturnCallback(function ($url) use (&$urls) {
+            $urls[] = $url;
+        });
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->once())->method('noteRejection')
+            ->with(403, 'GET /v3/payments/{id}', $this->anything());
+
+        try {
+            $this->serviceConCredenciales()->getPayment('abc123');
+            $this->fail('Se esperaba RefundException');
+        } catch (RefundException $e) {
+            $this->assertSame(403, $e->getHttpCode());
+        }
+        $this->assertSame([
+            'https://payment-api.khipu.com/v3/payments/abc123',
+            'https://payment-api.khipu.com/v3/merchants/505127/paymentMethods',
+        ], $urls);
+    }
+
+    public function testSiLaConsultaDeMediosAceptaLaApiKeyNoMarca(): void
+    {
+        $this->http->method('getStatus')->willReturnOnConsecutiveCalls(403, 200);
+        $this->http->method('getBody')->willReturnOnConsecutiveCalls('', '{"paymentMethods":[]}');
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->never())->method('noteRejection');
+        // La API aceptó la API Key: un primer rechazo anotado deja de contar.
+        $this->credenciales->expects($this->once())->method('clearPendingRejection');
+
+        $this->expectException(RefundException::class);
+        $this->serviceConCredenciales()->getPayment('abc123');
+    }
+
+    /** Un 403 aislado en la consulta de medios (la segunda consulta responde bien) no marca. */
+    public function testUnSolo403EnLaConsultaDeMediosNoMarca(): void
+    {
+        $this->http->method('getStatus')->willReturnOnConsecutiveCalls(403, 200);
+        $this->http->method('getBody')->willReturnOnConsecutiveCalls('', '{"paymentMethods":[]}');
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+
+        $this->expectException(RefundException::class);
+        $this->serviceConCredenciales()->getPaymentMethods('505127', 10);
+    }
+
+    /** Si la confirmación no responde (sin red, 5xx), tampoco marca. */
+    public function testSiLaConfirmacionFallaPorOtraCausaNoMarca(): void
+    {
+        $this->http->method('getStatus')->willReturnOnConsecutiveCalls(403, 503);
+        $this->http->method('getBody')->willReturnOnConsecutiveCalls('', '');
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->never())->method('noteRejection');
+        // No se sabe nada de la API Key: lo anotado sigue como estaba.
+        $this->credenciales->expects($this->never())->method('clearPendingRejection');
+
+        $this->expectException(RefundException::class);
+        $this->serviceConCredenciales()->getPaymentMethods('505127', 10);
+    }
+
+    /** Con la marca ya puesta, otro rechazo la renueva sin volver a confirmar. */
+    public function testConLaMarcaPuestaOtroRechazoNoVuelveAConfirmar(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('');
+        $this->http->expects($this->once())->method('get');
+        $this->credenciales->method('apiKeyRejection')->willReturn(['code' => 403]);
+        $this->credenciales->expects($this->once())->method('markApiKeyRejected');
+
+        $this->expectException(RefundException::class);
+        $this->serviceConCredenciales()->getPaymentMethods('505127', 10);
+    }
+
+    /** Un 403 con el texto «Forbidden» también cuenta como rechazo de la API Key. */
+    public function testConsultaDeMediosCon403ForbiddenSeAnota(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('Forbidden');
+        $this->credenciales->expects($this->once())->method('noteRejection')
+            ->with(403, 'GET /v3/merchants/{id}/paymentMethods', $this->anything());
+
+        $this->expectException(RefundException::class);
+        $this->serviceConCredenciales()->getPaymentMethods('505127', 10);
+    }
+
+    public function testUn403ConCuerpoNoMarca(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('{"message":"Forbidden"}');
+        $this->http->expects($this->once())->method('get');
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->never())->method('noteRejection');
+
+        $this->expectException(RefundException::class);
+        $this->serviceConCredenciales()->getPaymentMethods('505127', 10);
+    }
+
+    /** Una llamada con una API Key que no es la configurada y que Khipu rechaza: no hay marca. */
+    public function testUnRechazoConOtraApiKeyNoMarca(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('');
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->never())->method('noteRejection');
+
+        $this->expectException(RefundException::class);
+        $this->serviceConCredenciales(false)->getPaymentMethods('505127', 10, 'KEY-NUEVA');
+    }
+
+    public function testUnaRespuestaBuenaBorraLaMarcaVigente(): void
+    {
+        $this->http->method('getStatus')->willReturn(200);
+        $this->http->method('getBody')->willReturn('{"paymentMethods":[]}');
+        $this->credenciales->method('apiKeyRejection')->willReturn(['code' => 403]);
+        $this->credenciales->expects($this->once())->method('clearApiKeyRejection');
+
+        $this->assertSame([], $this->serviceConCredenciales()->getPaymentMethods('505127', 10));
+    }
+
+    public function testUnaRespuestaBuenaSinMarcaNoBorraNada(): void
+    {
+        $this->http->method('getStatus')->willReturn(200);
+        $this->http->method('getBody')->willReturn('{"paymentMethods":[]}');
+        $this->credenciales->method('apiKeyRejection')->willReturn(null);
+        $this->credenciales->expects($this->never())->method('clearApiKeyRejection');
+        // Lo anotado sí se borra: la API aceptó la API Key.
+        $this->credenciales->expects($this->once())->method('clearPendingRejection');
+
+        $this->serviceConCredenciales()->getPaymentMethods('505127', 10);
+    }
+
+    /** Si el estado de credenciales falla, la llamada responde igual que siempre. */
+    public function testSiMarcarFallaLaLlamadaNoCambia(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('');
+        $this->credenciales->method('noteRejection')->willThrowException(new \RuntimeException('sin base'));
+
+        try {
+            $this->serviceConCredenciales()->getPaymentMethods('505127', 10);
+            $this->fail('Se esperaba RefundException');
+        } catch (RefundException $e) {
+            $this->assertSame(403, $e->getHttpCode());
+        }
+    }
+
+    /** El rechazo al crear el cobro se confirma y se anota; devuelve lo que diga el estado. */
+    public function testConfirmarRechazoDeLaCreacionDelCobroAnota(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('');
+        $this->http->expects($this->exactly(2))->method('get')
+            ->with('https://payment-api.khipu.com/v3/merchants/505127/paymentMethods');
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->exactly(2))->method('noteRejection')->with(
+            403,
+            'POST /v3/payments',
+            CredentialState::fingerprint('505127', 'KEY-1')
+        )->willReturnOnConsecutiveCalls(false, true);
+        $service = $this->serviceConCredenciales();
+
+        // El primero queda anotado; el que llega pasado el tiempo mínimo deja la marca.
+        $this->assertFalse($service->confirmApiKeyRejection('POST /v3/payments', 403));
+        $this->assertTrue($service->confirmApiKeyRejection('POST /v3/payments', 403));
+    }
+
+    public function testConfirmarRechazoConLaApiKeyAceptadaNoMarca(): void
+    {
+        $this->http->method('getStatus')->willReturn(200);
+        $this->http->method('getBody')->willReturn('{"paymentMethods":[]}');
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->never())->method('noteRejection');
+        $this->credenciales->expects($this->once())->method('clearPendingRejection');
+
+        $this->assertFalse($this->serviceConCredenciales()->confirmApiKeyRejection('POST /v3/payments', 403));
+    }
+
+    public function testConfirmarRechazoSinRedNoMarcaNiLanza(): void
+    {
+        $this->http->method('get')->willThrowException(new \Exception('timeout'));
+        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
+        $this->credenciales->expects($this->never())->method('noteRejection');
+
+        $this->assertFalse($this->serviceConCredenciales()->confirmApiKeyRejection('POST /v3/payments', 403));
+    }
+
+    /** El aviso y el log nombran la ruta, nunca las cabeceras de la llamada. */
+    public function testLoQueSeAnotaNoLlevaCabecerasNiLaApiKey(): void
+    {
+        $this->http->method('getStatus')->willReturn(403);
+        $this->http->method('getBody')->willReturn('');
+        $anotado = [];
+        $this->credenciales->method('noteRejection')->willReturnCallback(function (...$a) use (&$anotado) {
+            $anotado = $a;
+            return false;
+        });
+
+        try {
+            $this->serviceConCredenciales()->getPayment('abc123');
+        } catch (RefundException $e) {
+        }
+        $texto = strtolower(implode(' ', array_map('strval', $anotado)));
+        $this->assertStringNotContainsString('key-1', $texto);
+        $this->assertStringNotContainsString('x-api-key', $texto);
+        $this->assertStringNotContainsString('abc123', $texto);
     }
 }

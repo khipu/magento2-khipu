@@ -48,7 +48,7 @@ class MethodsTable
     }
 
     /**
-     * Hay una tabla obtenida con "Conectar" para el Merchant_ID configurado.
+     * Hay una tabla traída de Khipu para el Merchant_ID configurado.
      * Si no la hay (recién actualizado desde 2.7.x, o cambió la cuenta), el
      * checkout muestra el botón único de Khipu como antes.
      */

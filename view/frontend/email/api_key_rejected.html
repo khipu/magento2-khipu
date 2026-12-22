@@ -1,0 +1,15 @@
+<!--@subject {{trans "[%store_name] Khipu está deshabilitado en tu checkout" store_name=$store_name}} @-->
+<!--@vars {
+"var code":"Código HTTP de la respuesta de Khipu",
+"var store_name":"Nombre de la tienda"
+} @-->
+
+{{template config_path="design/email/header_template"}}
+
+<p>{{trans "La API de Khipu rechazó la API Key configurada en tu tienda (HTTP %code), así que Khipu dejó de aparecer en el checkout." code=$code}}</p>
+
+<p>{{trans "Para volver a recibir pagos con Khipu, revisa que la API Key sea una vigente de tu cuenta de Khipu (si no la tienes, crea una nueva), pégala en Stores › Configuration › Sales › Payment Methods › Khipu y guarda la configuración."}}</p>
+
+<p>{{trans "Khipu vuelve a aparecer en cuanto la API acepte la API Key. La tienda la vuelve a probar sola cada hora."}}</p>
+
+{{template config_path="design/email/footer_template"}}

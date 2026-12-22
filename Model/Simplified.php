@@ -3,6 +3,7 @@
 namespace Khipu\Payment\Model;
 
 use Khipu\Payment\Model\Config\MethodsTable;
+use Khipu\Payment\Model\Credentials\CredentialState;
 use Magento\Framework\Api\AttributeValueFactory;
 use Magento\Framework\Api\ExtensionAttributesFactory;
 use Magento\Framework\App\Config\ScopeConfigInterface;
@@ -30,7 +31,7 @@ use Psr\Log\LoggerInterface;
 
 class Simplified extends AbstractMethod
 {
-    const KHIPU_MAGENTO_VERSION = "2.8.1";
+    const KHIPU_MAGENTO_VERSION = "2.8.2";
     const API_VERSION = "3.0";
 
     /**
@@ -47,12 +48,25 @@ class Simplified extends AbstractMethod
     const INFO_METHOD = 'khipu_payment_method';
     const INFO_METHOD_TITLE = 'khipu_payment_method_title';
 
+    /**
+     * Token del pedido para la URL de cancelación (en additional_information) y
+     * nombre del parámetro que lo lleva. La página de fallo solo cancela un
+     * pedido que tiene token si la URL trae el mismo.
+     */
+    const INFO_CANCEL_TOKEN = 'khipu_cancel_token';
+    const CANCEL_PARAM = 'khipu_cancel';
+
+    /** Largo máximo de `subject` y `body` de un cobro en la API de Khipu. */
+    const SUBJECT_MAX = 255;
+    const BODY_MAX = 5120;
+
     protected $_code = 'simplified';
     protected $_infoBlockType = \Khipu\Payment\Block\Info::class;
     protected $_isInitializeNeeded = true;
     protected $urlBuilder;
     protected $paymentMethods;
     protected $methodsTable;
+    protected $credentialState;
     protected $storeManager;
     protected $orderSender;
     protected $refundService;
@@ -86,8 +100,9 @@ class Simplified extends AbstractMethod
         ManagerInterface $messageManager,
         PaymentMethods $paymentMethods,
         MethodsTable $methodsTable,
-        AbstractResource $resource = null,
-        AbstractDb $resourceCollection = null,
+        CredentialState $credentialState,
+        ?AbstractResource $resource = null,
+        ?AbstractDb $resourceCollection = null,
         array $data = array()
     )
     {
@@ -114,16 +129,39 @@ class Simplified extends AbstractMethod
         $this->messageManager = $messageManager;
         $this->paymentMethods = $paymentMethods;
         $this->methodsTable = $methodsTable;
+        $this->credentialState = $credentialState;
+    }
+
+    /**
+     * ¿Está marcada como rechazada la API Key con la que cobra la tienda de
+     * este carro? La marca es de las credenciales del alcance por defecto: una
+     * tienda con su propia API Key no deja de ofrecer Khipu por ella.
+     */
+    private function apiKeyRechazada(?CartInterface $quote): bool
+    {
+        if (!$this->credentialState->isApiKeyRejected()) {
+            return false;
+        }
+        $storeId = $quote !== null ? $quote->getStoreId() : null;
+        $apiKey = (string) $this->getConfigData('api_key', $storeId);
+        if ($apiKey === '') {
+            return true;
+        }
+
+        return $this->credentialState->isApiKeyRejectedFor((string) $this->getConfigData('merchant_id', $storeId), $apiKey);
     }
 
     public function isAvailable(?CartInterface $quote = null)
     {
-        return parent::isAvailable($quote) && $this->isOfferedInCheckout() && $this->hasPayableMethod($quote);
+        return parent::isAvailable($quote)
+            && !$this->apiKeyRechazada($quote)
+            && $this->isOfferedInCheckout()
+            && $this->hasPayableMethod($quote);
     }
 
     /**
      * Con tabla conectada, queda algún medio activo que sirva para el total del
-     * carro (LigoPay y la transferencia normal tienen rango en soles, ver
+     * carro (LigoPay y la transferencia manual tienen rango en soles, ver
      * PaymentMethods::limitOf). Sin carro
      * o sin tabla no hay nada que filtrar. El navegador aplica la misma regla
      * fila por fila, porque el total cambia sin recargar el checkout.
@@ -191,7 +229,7 @@ class Simplified extends AbstractMethod
 
     /**
      * Además de la validación de Magento, rechaza un medio cuyo rango no
-     * incluye el total (en soles: LigoPay hasta 500, la transferencia normal
+     * incluye el total (en soles: LigoPay hasta 500, la transferencia manual
      * sobre 500; ver PaymentMethods::limitOf). La fila ya se
      * oculta en el checkout; esto cubre un total que cambió después de elegirla
      * y los checkouts por REST o GraphQL. Magento la llama al fijar el medio en
@@ -312,6 +350,10 @@ class Simplified extends AbstractMethod
 
         $token = self::nuevoToken();
         $payment->setAdditionalInformation('khipu_order_token', $token);
+        // El cobro nuevo lleva en su cancel_url el token de cancelación del pedido.
+        if ((string) $payment->getAdditionalInformation(self::INFO_CANCEL_TOKEN) === '') {
+            $payment->setAdditionalInformation(self::INFO_CANCEL_TOKEN, self::nuevoToken());
+        }
         $payment->save();
 
         $description = array();
@@ -326,12 +368,15 @@ class Simplified extends AbstractMethod
         $paymentData = [
             'amount' => (float)number_format($order->getGrandTotal(), $this->getDecimalPlaces($order->getOrderCurrencyCode()), '.', ''),
             'currency' => $order->getOrderCurrencyCode(),
-            'subject' => $this->storeManager->getWebsite()->getName() . ' Carro #' . $order->getIncrementId(),
+            'subject' => self::recortar(
+                $this->storeManager->getWebsite()->getName() . ' Carro #' . $order->getIncrementId(),
+                self::SUBJECT_MAX
+            ),
             'transaction_id' => $order->getIncrementId(),
-            'body' => join(', ', $description),
+            'body' => self::recortar(join(', ', $description), self::BODY_MAX),
             'custom' => $payment->getAdditionalInformation('khipu_order_token'),
             'return_url' => $this->urlBuilder->getUrl('checkout/onepage/success'),
-            'cancel_url' => $this->urlBuilder->getUrl('checkout/onepage/failure'),
+            'cancel_url' => $this->cancelUrl($order),
             'notify_url' => $notifyUrl,
             'notify_api_version' => '3.0',
             'payer_email' => $payerEmail
@@ -357,7 +402,13 @@ class Simplified extends AbstractMethod
 
         $response = curl_exec($ch);
         $curlError = curl_error($ch);
-        curl_close($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        unset($ch);
+
+        // Con FAILONERROR el cuerpo de un error no llega, así que un 401 o 403 se
+        // confirma con una consulta de medios: si la API rechaza la API Key, Khipu
+        // deja de ofrecerse y se avisa al comercio (ver CredentialState).
+        $this->revisarRechazoDeApiKey($httpCode);
 
         if ($curlError) {
             $msg = "Error de comunicación con Khipu: " . $curlError;
@@ -373,6 +424,50 @@ class Simplified extends AbstractMethod
                 $msg .= "Mensaje: " . $responseData['message'] . "\n";
             }
             return ['reason' => $msg, 'status' => false];
+        }
+    }
+
+    /**
+     * Texto recortado a un máximo de caracteres (no de bytes), que es como la
+     * API de Khipu mide `subject` y `body`.
+     */
+    public static function recortar(string $texto, int $maximo): string
+    {
+        if (function_exists('mb_substr')) {
+            return (string) mb_substr($texto, 0, $maximo, 'UTF-8');
+        }
+        // Sin mbstring: se corta en un límite de carácter UTF-8.
+        if (preg_match('/^.{0,' . $maximo . '}/us', $texto, $m)) {
+            return $m[0];
+        }
+
+        return substr($texto, 0, $maximo);
+    }
+
+    /**
+     * URL a la que vuelve el comprador cuando no paga. Lleva el token de
+     * cancelación del pedido; un pedido sin token (su cobro se creó con una
+     * versión anterior) usa la URL sin parámetros.
+     */
+    public function cancelUrl(Order $order): string
+    {
+        $payment = $order->getPayment();
+        $token = $payment ? (string) $payment->getAdditionalInformation(self::INFO_CANCEL_TOKEN) : '';
+        if ($token === '') {
+            return (string) $this->urlBuilder->getUrl('checkout/onepage/failure');
+        }
+
+        return (string) $this->urlBuilder->getUrl(
+            'checkout/onepage/failure',
+            ['_query' => [self::CANCEL_PARAM => $token]]
+        );
+    }
+
+    /** Un 401 o 403 al crear el cobro: confirma si es la API Key (nunca lanza). */
+    protected function revisarRechazoDeApiKey(int $httpCode): void
+    {
+        if ($httpCode === 401 || $httpCode === 403) {
+            $this->refundService->confirmApiKeyRejection('POST /v3/payments', $httpCode);
         }
     }
 
@@ -478,7 +573,7 @@ class Simplified extends AbstractMethod
      * redirección el comprador va ahí, y en embebido es el respaldo si el modal
      * no puede atender el pago (ver khipu-embedded.js). Para los medios que se
      * crean con medio obligatorio es la payment_url de Khipu, que muestra solo
-     * ese medio; la transferencia normal va a su URL propia, transfer_url.
+     * ese medio; la transferencia manual va a su URL propia, transfer_url.
      */
     public function buildPaymentResponse(Order $order, array $responseData, string $mode)
     {
@@ -514,7 +609,7 @@ class Simplified extends AbstractMethod
      * Modo de pago en el checkout según la fila del medio elegido. Pueden ser
      * embebidos los medios de Khipu Web (transferencia simplificada, LigoPay y
      * NAVE) cuya fila esté en "Embebido", y el modal se abre solo si la cuenta
-     * todavía tiene ese medio. La transferencia normal no está en Khipu Web:
+     * todavía tiene ese medio. La transferencia manual no está en Khipu Web:
      * redirige siempre, aunque la tabla guardada diga otra cosa. En redirección
      * se va a la URL del medio (ver buildPaymentResponse).
      */
@@ -544,11 +639,11 @@ class Simplified extends AbstractMethod
      *
      * - Sin medio elegido (botón único, pedidos de 2.7.x) o medio que ya no
      *   está activo: sin restricción.
-     * - Transferencia normal (siempre en redirección): sin restricción. Con el
+     * - Transferencia manual (siempre en redirección): sin restricción. Con el
      *   medio obligatorio, Khipu deja sin medios para pagar un cobro de 500 PEN
      *   o menos (visto con la cuenta de Perú); sin él se paga desde transfer_url.
      *   En soles ese medio solo se ofrece sobre 500 (PaymentMethods::limitOf):
-     *   bajo eso Khipu abre LigoPay aunque se pida la transferencia normal.
+     *   bajo eso Khipu abre LigoPay aunque se pida la transferencia manual.
      * - Fila en "Embebido" que cayó a redirección porque la cuenta perdió el
      *   medio (o no se pudo consultar): sin restricción, como en 2.7.0.
      * - Cualquier otro caso, embebido o redirección: el medio elegido.

@@ -14,8 +14,9 @@ define([
     // - Khipu Web no carga o falla al iniciar: va directo a la URL del medio en el
     //   sitio de Khipu (fallbackUrl), como en el modo redirección.
     // - Khipu Web termina sin un pago (un error o un abandono del comprador) y
-    //   sin indicar a dónde ir (exitUrl): va a checkout/onepage/failure, sin
-    //   avisos acá. failure consulta el cobro en Khipu y deja en el carrito un
+    //   sin indicar a dónde ir (exitUrl): va a la URL de cancelación del pedido
+    //   (cancelUrl, la página checkout/onepage/failure con el token del pedido),
+    //   sin avisos acá. failure consulta el cobro en Khipu y deja en el carrito un
     //   solo mensaje según su estado real: "tu pedido fue cancelado, puedes
     //   intentar de nuevo", o "no pudimos cancelar tu pago; si ya pagaste…". Así
     //   el comprador nunca lee que reintente antes de saberse si pagó. Si Khipu
@@ -44,6 +45,22 @@ define([
         salir(url.build(ruta));
     }
 
+    // Página de fallo del pedido. cancelUrl viene del servidor con el token del
+    // pedido; solo se usa si es de este mismo sitio.
+    var urlDeCancelacion = null;
+
+    function esDeEsteSitio(destino) {
+        return typeof destino === 'string' && destino.indexOf(window.location.origin + '/') === 0;
+    }
+
+    function irAFallo() {
+        if (esDeEsteSitio(urlDeCancelacion)) {
+            salir(urlDeCancelacion);
+            return;
+        }
+        ir('checkout/onepage/failure');
+    }
+
     // Solo se navega a una URL https: viene de la respuesta del servidor, pero no
     // se confía en ella más de lo necesario.
     function urlValida(destino) {
@@ -67,7 +84,7 @@ define([
             content: $t('No pudimos cargar el pago de Khipu. Intenta nuevamente o elige otro medio de pago.'),
             actions: {
                 always: function () {
-                    ir('checkout/onepage/failure');
+                    irAFallo();
                 }
             }
         });
@@ -78,9 +95,12 @@ define([
          * @param {String} paymentId   id del cobro en Khipu
          * @param {String} fallbackUrl URL del medio en el sitio de Khipu (la misma
          *                             a la que se iría en modo redirección)
+         * @param {String} cancelUrl   página de fallo del pedido, con su token
          */
-        open: function (paymentId, fallbackUrl) {
+        open: function (paymentId, fallbackUrl, cancelUrl) {
             var mejorRango = 0;
+
+            urlDeCancelacion = cancelUrl || null;
 
             // Sin id de cobro no hay nada que abrir: no dejar al cliente en un checkout muerto.
             if (!paymentId) {
@@ -127,7 +147,7 @@ define([
                                 // ejemplo, su botón de transferencia manual).
                                 salir(exitUrl);
                             } else {
-                                ir('checkout/onepage/failure');
+                                irAFallo();
                             }
                         }
                     });

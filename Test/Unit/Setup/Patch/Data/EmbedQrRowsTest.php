@@ -102,7 +102,7 @@ class EmbedQrRowsTest extends TestCase
         ]]);
 
         return [
-            'sin tabla (instalación nueva o 2.7.x sin Conectar)' => [[]],
+            'sin tabla (instalación nueva o 2.7.x sin conectar la cuenta)' => [[]],
             'valor vacío' => [[['config_id' => '1', 'value' => '']]],
             'valor nulo' => [[['config_id' => '1', 'value' => null]]],
             'JSON roto' => [[['config_id' => '1', 'value' => '{no es json']]],

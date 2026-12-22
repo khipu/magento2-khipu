@@ -7,6 +7,7 @@
             <model>Khipu\Payment\Model\Simplified</model>
             <title>khipu</title>
             <payment_action>Authorization</payment_action>
+            <payment_complete_status>processing</payment_complete_status>
             <invoice_settings>default</invoice_settings>
         </simplified>
     </payment>

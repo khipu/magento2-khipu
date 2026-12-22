@@ -6,12 +6,21 @@ define(
 		'mage/url',
 		'Magento_Checkout/js/action/place-order',
 		'Khipu_Payment/js/khipu-embedded',
-		'Magento_Checkout/js/model/quote'
+		'Magento_Checkout/js/model/quote',
+		'mage/cookies'
 	],
 	function ($,ko,Component,url,placeOrderAction,khipuEmbedded,quote) {
 		'use strict';
 
 		var khipuConfig = (window.checkoutConfig && window.checkoutConfig.payment && window.checkoutConfig.payment.khipu) || {};
+
+		// El form key de la sesión: el que el checkout entrega en su configuración
+		// (o el de la página); la cookie queda de respaldo.
+		function formKey() {
+			return (window.checkoutConfig && window.checkoutConfig.formKey)
+				|| window.FORM_KEY
+				|| ($.mage && $.mage.cookies ? $.mage.cookies.get('form_key') : null);
+		}
 
 		// Total y moneda del carro tal como están ahora en el checkout (cambian
 		// con el envío o un cupón, sin recargar la página).
@@ -39,7 +48,7 @@ define(
 		}
 
 		// Un medio con rango de monto (`limit`; en soles: LigoPay hasta 500 y
-		// la transferencia normal sobre 500) no se ofrece cuando el total queda
+		// la transferencia manual sobre 500) no se ofrece cuando el total queda
 		// fuera. Se compara en céntimos, igual que el servidor
 		// (PaymentMethods::outOfRange), que es quien garantiza la regla.
 		// Ante cualquier dato que falte, el medio se ofrece.
@@ -161,7 +170,7 @@ define(
 																 url: url.build('khipupayment/payment/placeOrder'),
 																 type: 'POST',
 																 dataType: 'json',
-																 data: {quote_id: quoteId}
+																 data: {quote_id: quoteId, form_key: formKey()}
 															 });
 
 										request.done(function (response) {
@@ -169,13 +178,19 @@ define(
 												if (response.mode === 'embedded') {
 													// payment_url es la URL del medio en Khipu: el respaldo
 													// si el modal no puede atender el pago.
-													khipuEmbedded.open(response.payment_id, response.payment_url);
+													khipuEmbedded.open(response.payment_id, response.payment_url, response.cancel_url);
 												} else {
 													window.location.replace(response.payment_url);
 												}
 											} else {
 												if(confirm(response.reason)) {
-													window.location.replace(url.build('/checkout/onepage/failure'));
+													// cancel_url es la página de fallo con el token del pedido.
+													window.location.replace(
+														typeof response.cancel_url === 'string'
+															&& response.cancel_url.indexOf(window.location.origin + '/') === 0
+															? response.cancel_url
+															: url.build('/checkout/onepage/failure')
+													);
 												}
 											}
 										});

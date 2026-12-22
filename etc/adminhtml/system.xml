@@ -3,8 +3,9 @@
 <config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:module:Magento_Config:etc/system_file.xsd">
     <system>
         <section id="payment">
-            <group id="simplified" translate="label" type="text" sortOrder="88" showInDefault="1" showInWebsite="1" showInStore="1">
+            <group id="simplified" translate="label" type="text" sortOrder="1" showInDefault="1" showInWebsite="1" showInStore="1">
                 <label>Khipu</label>
+                <frontend_model>Khipu\Payment\Block\Adminhtml\System\Config\Fieldset\Expanded</frontend_model>
                 <comment>
                     <![CDATA[<a href="https://khipu.com/" target="_blank">Click here to sign up for khipu account.</a>]]>
                 </comment>
@@ -14,6 +15,7 @@
                 </field>
                 <field id="api_key" translate="label" type="Khipu\Payment\Block\Adminhtml\System\Config\Form\Element\MaskedCredential" sortOrder="3" showInDefault="1" showInWebsite="1" showInStore="0">
                     <label>API Key</label>
+                    <comment><![CDATA[Va en cada llamada a la API de Khipu (crear el cobro, consultar medios, reversas). Se crea en tu cuenta de Khipu; al crearla, el panel de Khipu puede llamarla «Llave». No es el Secret.]]></comment>
                     <backend_model>Khipu\Payment\Model\Config\Backend\MaskedCredential</backend_model>
                 </field>
                 <field id="merchant_id" translate="label" type="text" sortOrder="4" showInDefault="1" showInWebsite="1" showInStore="0">
@@ -22,11 +24,8 @@
 
                 <field id="merchant_secret" translate="label" type="Khipu\Payment\Block\Adminhtml\System\Config\Form\Element\MaskedCredential" sortOrder="5" showInDefault="1" showInWebsite="1" showInStore="0">
                     <label>Secret</label>
+                    <comment><![CDATA[El secret de tu cuenta de cobrador de Khipu: con él se comprueba la firma de las notificaciones de pago. Si no calza, los pedidos pagados quedan pendientes. No es la API Key.]]></comment>
                     <backend_model>Khipu\Payment\Model\Config\Backend\MaskedCredential</backend_model>
-                </field>
-                <field id="connect" sortOrder="6" showInDefault="1" showInWebsite="0" showInStore="0">
-                    <label></label>
-                    <frontend_model>Khipu\Payment\Block\Adminhtml\System\Config\ConnectButton</frontend_model>
                 </field>
                 <field id="payment_methods" translate="label" sortOrder="7" showInDefault="1" showInWebsite="0" showInStore="0">
                     <label>Medios de pago</label>

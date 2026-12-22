@@ -3,7 +3,9 @@ declare(strict_types=1);
 
 namespace Khipu\Payment\Test\Unit\Controller\Payment;
 
+use Khipu\Payment\Model\Credentials\CredentialState;
 use Khipu\Payment\Controller\Payment\Callback;
+use Khipu\Payment\Model\Notification\Rejection;
 use Khipu\Payment\Model\PendingChargeDeleter;
 use Khipu\Payment\Model\Refund\CaptureRegistrar;
 use Khipu\Payment\Model\Refund\RefundException;
@@ -26,12 +28,18 @@ use Psr\Log\LoggerInterface;
 
 class CallbackTest extends TestCase
 {
+    /** @var CredentialState&MockObject */
+    private $credenciales;
+
     private Callback $callback;
     private RefundService&MockObject $service;
     private LoggerInterface&MockObject $logger;
     private NotifierInterface&MockObject $notifier;
+    /** Valor guardado de «Estado del pago Exitoso». */
+    private ?string $estadoConfigurado = 'complete';
     /** Código HTTP de la última respuesta de execute(). */
     private ?int $ultimoCodigo = null;
+    private $respuesta = null;
 
     protected function setUp(): void
     {
@@ -41,9 +49,9 @@ class CallbackTest extends TestCase
         }, E_WARNING | E_NOTICE);
 
         $scopeConfig = $this->createMock(ScopeConfigInterface::class);
-        $scopeConfig->method('getValue')->willReturnCallback(static fn($path) => match ($path) {
+        $scopeConfig->method('getValue')->willReturnCallback(fn($path) => match ($path) {
             'payment/simplified/merchant_id' => '505127',
-            'payment/simplified/payment_complete_status' => 'complete',
+            'payment/simplified/payment_complete_status' => $this->estadoConfigurado,
             default => null,
         });
 
@@ -67,6 +75,8 @@ class CallbackTest extends TestCase
             static fn($ruta, $params) => 'https://tienda.test/admin/' . $ruta . '/order_id/' . $params['order_id'] . '/'
         );
         $this->inyectar('backendUrl', $backendUrl);
+        $this->credenciales = $this->createMock(CredentialState::class);
+        $this->inyectar('credentialState', $this->credenciales);
     }
 
     protected function tearDown(): void
@@ -92,7 +102,8 @@ class CallbackTest extends TestCase
         ?string $cobroGuardado = 'q3prvfhnazc9',
         ?string $state = null,
         ?string $notaYaDejada = null,
-        ?string $token = 'token-1'
+        ?string $token = 'token-1',
+        string $metodo = 'simplified'
     ): Order {
         $payment = $this->createMock(Payment::class);
         $payment->method('getAdditionalInformation')->willReturnCallback(
@@ -104,9 +115,17 @@ class CallbackTest extends TestCase
             }
         );
         $payment->method('getLastTransId')->willReturn($cobroYaRegistrado);
+        $payment->method('getMethod')->willReturn($metodo);
 
+        // Como el core: cada state con sus status; `pending` es de `new`.
         $config = $this->createMock(OrderConfig::class);
-        $config->method('getStateDefaultStatus')->willReturn('complete');
+        $config->method('getStateDefaultStatus')->willReturnCallback(static fn($state) => $state);
+        $config->method('getStateStatuses')->willReturnCallback(static fn($state) => match ($state) {
+            'new' => ['pending'],
+            'processing' => ['processing', 'en_preparacion'],
+            'complete' => ['complete'],
+            default => [],
+        });
 
         $order = $this->createMock(Order::class);
         $order->method('getIncrementId')->willReturn('000000088');
@@ -114,7 +133,7 @@ class CallbackTest extends TestCase
         $order->method('getGrandTotal')->willReturn(1.0);
         $order->method('getOrderCurrencyCode')->willReturn('PEN');
         $order->method('getPayment')->willReturn($payment);
-        $order->method('getState')->willReturn($state);
+        $order->method('getState')->willReturn($state ?? 'new');
         $order->method('prepareInvoice')->willReturn($this->createMock(Invoice::class));
         $order->method('getConfig')->willReturn($config);
 
@@ -198,6 +217,36 @@ class CallbackTest extends TestCase
         foreach (['basura', 't=1', 's=abc', ',,', 't=1,s', '=,='] as $cabecera) {
             $this->assertFalse($this->callback->isValidSignature($cuerpo, $cabecera, self::SECRET), $cabecera);
         }
+    }
+
+    /**
+     * «Estado del pago Exitoso» guarda un status. Vale si es de un state de pedido
+     * pagado; vacío o de otro state, el pedido queda en processing.
+     *
+     * @dataProvider estadosDelPagoExitoso
+     */
+    public function testElPedidoPagadoQuedaEnUnEstadoValido(?string $configurado, string $state, string $status): void
+    {
+        $this->estadoConfigurado = $configurado;
+        $order = $this->orden();
+        $order->expects($this->once())->method('setState')->with($state)->willReturnSelf();
+        $order->expects($this->once())->method('setStatus')->with($status)->willReturnSelf();
+        $order->expects($this->once())->method('addStatusToHistory')->with($status, $this->anything());
+
+        $this->callback->validateKhipuCallback($order, $this->notificacionLigoPay(), '3.0');
+    }
+
+    public static function estadosDelPagoExitoso(): array
+    {
+        return [
+            'complete' => ['complete', 'complete', 'complete'],
+            'processing' => ['processing', 'processing', 'processing'],
+            'status propio de processing' => ['en_preparacion', 'processing', 'en_preparacion'],
+            'sin configurar' => [null, 'processing', 'processing'],
+            'vacío' => ['', 'processing', 'processing'],
+            'status de un pedido sin pagar' => ['pending', 'processing', 'processing'],
+            'status que ya no existe' => ['borrado', 'processing', 'processing'],
+        ];
     }
 
     public function testUnPagoLigoPaySinDatosDeBancoMarcaElPedidoComoPagado(): void
@@ -750,7 +799,10 @@ class CallbackTest extends TestCase
         $jsonFactory->method('create')->willReturnCallback(function () {
             $json = $this->getMockBuilder(Json::class)->disableOriginalConstructor()
                 ->onlyMethods(['setData', 'setStatusHeader'])->getMock();
-            $json->method('setData')->willReturnSelf();
+            $json->method('setData')->willReturnCallback(function ($datos) use ($json) {
+                $this->respuesta = $datos;
+                return $json;
+            });
             $json->method('setStatusHeader')->willReturnCallback(function ($codigo) use ($json) {
                 $this->ultimoCodigo = $codigo;
                 return $json;
@@ -766,6 +818,7 @@ class CallbackTest extends TestCase
             'lockManager' => $candado,
             'order' => $modelo,
             'khipuLogger' => $this->logger,
+            'credentialState' => $this->credenciales,
         ] as $prop => $valor) {
             $r = new \ReflectionProperty(Callback::class, $prop);
             $r->setAccessible(true);
@@ -830,8 +883,9 @@ class CallbackTest extends TestCase
     public static function salidasDelCallback(): array
     {
         return [
-            'rechazo (400)' => [new \Exception('Amount mismatch'), 400],
-            'reintento (503)' => [new \Exception('retry', Callback::HTTP_RETRY), Callback::HTTP_RETRY],
+            'rechazo (400)' => [new Rejection('Amount mismatch'), 400],
+            'reintento (503)' => [new Rejection('retry', Callback::HTTP_RETRY), Callback::HTTP_RETRY],
+            'error inesperado (500)' => [new \RuntimeException('SQLSTATE: detalle interno'), Callback::HTTP_ERROR],
         ];
     }
 
@@ -848,18 +902,41 @@ class CallbackTest extends TestCase
         $this->assertSame($codigo, $this->ejecutar($callback, $cuerpo));
     }
 
-    /** Un error que no es Exception (p. ej. TypeError) sale igual, pero suelta el candado. */
-    public function testElCandadoSeSueltaAnteUnErrorInesperado(): void
+    /**
+     * Un error que no es Exception (p. ej. TypeError) también responde 500 para
+     * que Khipu reintente: suelta el candado, deja el detalle en el log y no lo
+     * manda en la respuesta.
+     */
+    public function testUnErrorInesperadoResponde500SinDetalle(): void
     {
         $cuerpo = json_encode($this->notificacionLigoPay());
         $candado = $this->createMock(LockManagerInterface::class);
         $candado->method('lock')->willReturn(true);
         $candado->expects($this->once())->method('unlock');
         $callback = $this->callbackParaExecute($cuerpo, $candado, $this->orden());
-        $callback->method('validateKhipuCallback')->willThrowException(new \TypeError('boom'));
+        $callback->method('validateKhipuCallback')->willThrowException(new \TypeError('boom interno'));
+        $this->logger->expects($this->once())->method('error')->with(
+            $this->stringContains('inesperado'),
+            $this->callback(static fn(array $c) => $c['exception'] === \TypeError::class && $c['error'] === 'boom interno')
+        );
 
-        $this->expectException(\TypeError::class);
-        $this->ejecutar($callback, $cuerpo);
+        $this->assertSame(Callback::HTTP_ERROR, $this->ejecutar($callback, $cuerpo));
+        $this->assertStringNotContainsString('boom', json_encode($this->respuesta));
+    }
+
+    /** La cabecera de la firma se lee igual con espacios y con campos que no se conocen. */
+    public function testLaCabeceraDeLaFirmaToleraEspaciosYCamposExtra(): void
+    {
+        $callback = $this->callbackParaExecute('{}', $this->createMock(LockManagerInterface::class), $this->orden());
+        $cuerpo = '{"payment_id":"abc"}';
+        $t = '1792600000000';
+        $s = base64_encode(hash_hmac('sha256', $t . '.' . $cuerpo, 'secreto', true));
+
+        $this->assertTrue($callback->isValidSignature($cuerpo, "t=$t,s=$s", 'secreto'));
+        $this->assertTrue($callback->isValidSignature($cuerpo, " t=$t , s=$s ", 'secreto'));
+        $this->assertTrue($callback->isValidSignature($cuerpo, "v=1, t=$t, otro, s=$s, x=y", 'secreto'));
+        $this->assertFalse($callback->isValidSignature($cuerpo, "t=$t, s=$s", 'otro-secreto'));
+        $this->assertFalse($callback->isValidSignature($cuerpo, "t=$t", 'secreto'));
     }
 
     /** Pedido que no existe: 404, y el candado se suelta. */
@@ -875,5 +952,135 @@ class CallbackTest extends TestCase
         $callback->expects($this->never())->method('validateKhipuCallback');
 
         $this->assertSame(404, $this->ejecutar($callback, $cuerpo));
+    }
+
+    /** Una firma con forma de Khipu que no calza con el Secret cuenta para el aviso y responde 401. */
+    public function testFirmaQueNoCalzaCuentaParaElAvisoYResponde401(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $candado = $this->createMock(LockManagerInterface::class);
+        $candado->expects($this->never())->method('lock');
+        $callback = $this->callbackParaExecute($cuerpo, $candado, $this->orden());
+        $t = '1792600000000';
+        $s = base64_encode(hash_hmac('sha256', $t . '.' . $cuerpo, 'otro-secret', true));
+        $this->credenciales->expects($this->once())->method('isWellFormedSignature')->with($t, $s)->willReturn(true);
+        $this->credenciales->expects($this->once())->method('recordSignatureMismatch');
+        $this->credenciales->expects($this->never())->method('recordSignatureMatch');
+
+        $_SERVER['HTTP_X_KHIPU_SIGNATURE'] = 't=' . $t . ',s=' . $s;
+        try {
+            $callback->execute();
+        } finally {
+            unset($_SERVER['HTTP_X_KHIPU_SIGNATURE']);
+        }
+        $this->assertSame(401, $this->ultimoCodigo);
+    }
+
+    /**
+     * Una firma inventada desde afuera no cuenta: solo cuenta si el cuerpo es de
+     * un cobro pendiente de la tienda y trae su token.
+     *
+     * @dataProvider cuerposQueNoCuentan
+     */
+    public function testFirmaQueNoCalzaSinCobroPendienteNoCuenta(string $cuerpo, array $orden): void
+    {
+        $order = $this->orden(...$orden);
+        $callback = $this->callbackParaExecute($cuerpo, $this->createMock(LockManagerInterface::class), $order);
+        $t = '1792600000000';
+        $s = base64_encode(hash_hmac('sha256', $t . '.' . $cuerpo, 'otro-secret', true));
+        $this->credenciales->method('isWellFormedSignature')->willReturn(true);
+        $this->credenciales->expects($this->never())->method('recordSignatureMismatch');
+
+        $_SERVER['HTTP_X_KHIPU_SIGNATURE'] = 't=' . $t . ',s=' . $s;
+        try {
+            $callback->execute();
+        } finally {
+            unset($_SERVER['HTTP_X_KHIPU_SIGNATURE']);
+        }
+        $this->assertSame(401, $this->ultimoCodigo);
+    }
+
+    public static function cuerposQueNoCuentan(): array
+    {
+        $cuerpo = static fn(array $datos) => json_encode($datos + ['payment_id' => 'x', 'transaction_id' => '000000088']);
+
+        return [
+            'cuerpo que no es JSON' => ['hola', []],
+            'JSON que no es objeto' => ['"hola"', []],
+            'sin pedido' => [json_encode(['payment_id' => 'x', 'custom' => 'token-1']), []],
+            'sin token' => [$cuerpo([]), []],
+            'token que no es texto' => [$cuerpo(['custom' => ['token-1']]), []],
+            'token de otro cobro' => [$cuerpo(['custom' => 'otro-token']), []],
+            'pedido sin token guardado' => [$cuerpo(['custom' => '']), ['token' => '']],
+            'pedido de otro medio' => [$cuerpo(['custom' => 'token-1']), ['metodo' => 'checkmo']],
+            'pedido cancelado' => [$cuerpo(['custom' => 'token-1']), ['state' => 'canceled']],
+            'pedido ya pagado' => [$cuerpo(['custom' => 'token-1']), ['state' => 'processing']],
+        ];
+    }
+
+    public function testFirmaQueNoCalzaDeUnPedidoQueNoExisteNoCuenta(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $order = $this->createMock(Order::class);
+        $order->method('getId')->willReturn(null);
+        $order->expects($this->never())->method('getPayment');
+        $callback = $this->callbackParaExecute($cuerpo, $this->createMock(LockManagerInterface::class), $order);
+        $this->credenciales->method('isWellFormedSignature')->willReturn(true);
+        $this->credenciales->expects($this->never())->method('recordSignatureMismatch');
+
+        $_SERVER['HTTP_X_KHIPU_SIGNATURE'] = 't=1792600000000,s=' . base64_encode(str_repeat('a', 32));
+        try {
+            $callback->execute();
+        } finally {
+            unset($_SERVER['HTTP_X_KHIPU_SIGNATURE']);
+        }
+        $this->assertSame(401, $this->ultimoCodigo);
+    }
+
+    /** Lo que no tiene forma de firma de Khipu no cuenta, pero igual responde 401. */
+    public function testFirmaSinFormaDeKhipuNoCuenta(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $callback = $this->callbackParaExecute($cuerpo, $this->createMock(LockManagerInterface::class), $this->orden());
+        $this->credenciales->method('isWellFormedSignature')->willReturn(false);
+        $this->credenciales->expects($this->never())->method('recordSignatureMismatch');
+
+        $_SERVER['HTTP_X_KHIPU_SIGNATURE'] = 't=1,s=basura';
+        try {
+            $callback->execute();
+        } finally {
+            unset($_SERVER['HTTP_X_KHIPU_SIGNATURE']);
+        }
+        $this->assertSame(401, $this->ultimoCodigo);
+    }
+
+    /** Una firma correcta borra el conteo. */
+    public function testFirmaCorrectaBorraElConteo(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $candado = $this->createMock(LockManagerInterface::class);
+        $candado->method('lock')->willReturn(true);
+        $callback = $this->callbackParaExecute($cuerpo, $candado, $this->orden());
+        $this->credenciales->expects($this->once())->method('recordSignatureMatch');
+        $this->credenciales->expects($this->never())->method('recordSignatureMismatch');
+
+        $this->assertSame(200, $this->ejecutar($callback, $cuerpo));
+    }
+
+    /** Si el registro del conteo falla, la respuesta a Khipu no cambia. */
+    public function testSiElConteoFallaLaRespuestaNoCambia(): void
+    {
+        $cuerpo = json_encode($this->notificacionLigoPay());
+        $callback = $this->callbackParaExecute($cuerpo, $this->createMock(LockManagerInterface::class), $this->orden());
+        $this->credenciales->method('isWellFormedSignature')->willReturn(true);
+        $this->credenciales->method('recordSignatureMismatch')->willThrowException(new \RuntimeException('sin base'));
+
+        $_SERVER['HTTP_X_KHIPU_SIGNATURE'] = 't=1792600000000,s=' . str_repeat('A', 43) . '=';
+        try {
+            $callback->execute();
+        } finally {
+            unset($_SERVER['HTTP_X_KHIPU_SIGNATURE']);
+        }
+        $this->assertSame(401, $this->ultimoCodigo);
     }
 }

@@ -20,7 +20,7 @@ use Magento\Framework\Setup\Patch\DataPatchInterface;
  * redirección elegida después se respeta.
  *
  * No toca la simplificada (su modo sí lo eligió el comercio) ni la
- * transferencia normal (siempre redirige).
+ * transferencia manual (siempre redirige).
  */
 class EmbedQrRows implements DataPatchInterface
 {
