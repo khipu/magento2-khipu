@@ -45,6 +45,21 @@
             <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>
         </arguments>
     </type>
+    <type name="Khipu\Payment\Model\Credentials\CredentialState">
+        <arguments>
+            <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>
+        </arguments>
+    </type>
+    <type name="Khipu\Payment\Model\Credentials\RejectionMailer">
+        <arguments>
+            <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>
+        </arguments>
+    </type>
+    <type name="Khipu\Payment\Model\Ui\ConfigProvider">
+        <arguments>
+            <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>
+        </arguments>
+    </type>
     <type name="Khipu\Payment\Model\Config\Connector">
         <arguments>
             <argument name="khipuLogger" xsi:type="object">KhipuPaymentLogger</argument>

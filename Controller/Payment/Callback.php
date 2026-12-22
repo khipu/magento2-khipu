@@ -1,6 +1,8 @@
 <?php
 namespace Khipu\Payment\Controller\Payment;
 
+use Khipu\Payment\Model\Credentials\CredentialState;
+use Khipu\Payment\Model\Notification\Rejection;
 use Khipu\Payment\Model\PendingChargeDeleter;
 use Khipu\Payment\Model\Simplified;
 use Khipu\Payment\Model\Refund\CaptureRegistrar;
@@ -34,6 +36,7 @@ class Callback extends Action implements CsrfAwareActionInterface
     protected $lockManager;
     protected $notifier;
     protected $backendUrl;
+    protected $credentialState;
 
     /**
      * Segundos que una notificación espera a otra del mismo pedido. Si no se
@@ -74,6 +77,9 @@ class Callback extends Action implements CsrfAwareActionInterface
     /** Código de la excepción (y respuesta HTTP) para que Khipu reintente la notificación. */
     public const HTTP_RETRY = 503;
 
+    /** Respuesta HTTP ante un error inesperado al procesar una notificación con firma válida. */
+    public const HTTP_ERROR = 500;
+
     public function __construct(
         Context $context,
         Order $order,
@@ -87,7 +93,8 @@ class Callback extends Action implements CsrfAwareActionInterface
         PendingChargeDeleter $chargeDeleter,
         LockManagerInterface $lockManager,
         NotifierInterface $notifier,
-        BackendUrl $backendUrl
+        BackendUrl $backendUrl,
+        CredentialState $credentialState
     )
     {
         parent::__construct($context);
@@ -103,6 +110,7 @@ class Callback extends Action implements CsrfAwareActionInterface
         $this->lockManager = $lockManager;
         $this->notifier = $notifier;
         $this->backendUrl = $backendUrl;
+        $this->credentialState = $credentialState;
     }
 
     public function createCsrfValidationException(RequestInterface $request): ?InvalidRequestException
@@ -120,7 +128,7 @@ class Callback extends Action implements CsrfAwareActionInterface
         $secret = $this->scopeConfig->getValue('payment/simplified/merchant_secret');
 
         if (!$secret) {
-            throw new \Exception('Missing secret in configuration');
+            throw new \RuntimeException('Missing secret in configuration');
         }
         $raw_post = $this->leerCuerpo();
         $signature = $_SERVER['HTTP_X_KHIPU_SIGNATURE'] ?? '';
@@ -131,9 +139,29 @@ class Callback extends Action implements CsrfAwareActionInterface
 
         // Sin esto, cualquiera que conozca la URL podría marcar un pedido como pagado.
         if (!$this->isValidSignature((string) $raw_post, (string) $signature, (string) $secret)) {
+            $this->contarFirmaQueNoCalza((string) $signature, (string) $raw_post);
             return $this->resultJsonFactory->create()->setData(['error' => 'Invalid signature'])->setStatusHeader(401);
         }
+        $this->registrarFirmaQueCalza();
 
+        // Con la firma ya verificada, cualquier error inesperado responde 500 con
+        // un texto fijo: Khipu reintenta y el detalle queda solo en el log.
+        try {
+            return $this->atender((string) $raw_post);
+        } catch (\Throwable $e) {
+            $this->khipuLogger->error('Error inesperado al procesar la notificación de pago', [
+                'exception' => get_class($e),
+                'error' => $e->getMessage(),
+            ]);
+            return $this->resultJsonFactory->create()
+                ->setData(['error' => 'Internal error, retry later'])
+                ->setStatusHeader(self::HTTP_ERROR);
+        }
+    }
+
+    /** Atiende una notificación cuya firma ya se verificó. */
+    private function atender(string $raw_post)
+    {
         $notificationData = json_decode($raw_post, true);
 
         if (!is_array($notificationData) || !isset($notificationData['payment_id'])) {
@@ -177,7 +205,7 @@ class Callback extends Action implements CsrfAwareActionInterface
 
         try {
             $this->validateKhipuCallback($order, $notificationData, '3.0');
-        } catch (\Exception $e) {
+        } catch (Rejection $e) {
             // 503 = no se pudo decidir ahora (Khipu no respondió, o el cobro sigue en
             // verificación): Khipu reintenta. Todo lo demás es un rechazo (400).
             $codigo = $e->getCode() === self::HTTP_RETRY ? self::HTTP_RETRY : 400;
@@ -194,20 +222,7 @@ class Callback extends Action implements CsrfAwareActionInterface
      */
     public function isValidSignature(string $rawBody, string $signatureHeader, string $secret): bool
     {
-        $t_value = '';
-        $s_value = '';
-        foreach (explode(',', $signatureHeader) as $part) {
-            $kv = explode('=', $part, 2);
-            if (count($kv) !== 2) {
-                continue;
-            }
-            [$key, $value] = $kv;
-            if ($key === 't') {
-                $t_value = $value;
-            } elseif ($key === 's') {
-                $s_value = $value;
-            }
-        }
+        [$t_value, $s_value] = self::partesDeLaFirma($signatureHeader);
 
         if ($t_value === '' || $s_value === '' || $secret === '') {
             return false;
@@ -219,18 +234,130 @@ class Callback extends Action implements CsrfAwareActionInterface
     }
 
 
+    /**
+     * [t, s] de la cabecera X-Khipu-Signature ("t=<timestamp>,s=<firma>"); '' si
+     * falta. Tolera espacios alrededor de cada parte y campos que no conoce.
+     */
+    private static function partesDeLaFirma(string $signatureHeader): array
+    {
+        $t_value = '';
+        $s_value = '';
+        foreach (explode(',', $signatureHeader) as $part) {
+            $kv = explode('=', $part, 2);
+            if (count($kv) !== 2) {
+                continue;
+            }
+            $key = trim($kv[0]);
+            $value = trim($kv[1]);
+            if ($key === 't') {
+                $t_value = $value;
+            } elseif ($key === 's') {
+                $s_value = $value;
+            }
+        }
+
+        return [$t_value, $s_value];
+    }
+
+    /**
+     * Una firma con forma de Khipu que no calza con el Secret cuenta para el aviso
+     * del admin (CredentialState): suele ser un Secret mal copiado y los pedidos
+     * pagados quedan pendientes. Solo cuenta lo que de verdad viene de Khipu: la
+     * cabecera tiene forma de firma de Khipu y el cuerpo es de un cobro pendiente
+     * de esta tienda (ver esDeUnCobroPendiente). Nunca cambia la respuesta.
+     */
+    private function contarFirmaQueNoCalza(string $signatureHeader, string $rawBody): void
+    {
+        try {
+            [$t, $s] = self::partesDeLaFirma($signatureHeader);
+            if ($this->credentialState->isWellFormedSignature($t, $s) && $this->esDeUnCobroPendiente($rawBody)) {
+                $this->credentialState->recordSignatureMismatch();
+            }
+        } catch (\Throwable $e) {
+            $this->khipuLogger->warning('No se pudo registrar la firma que no calza', ['error' => $e->getMessage()]);
+        }
+    }
+
+    /**
+     * State y status del pedido pagado, a partir de «Estado del pago Exitoso». Ese
+     * campo guarda un status: vale si pertenece a un state de pedido pagado
+     * (processing o complete). Vacío, o un status de otro state (o que ya no
+     * existe), cae a processing con su status por defecto.
+     *
+     * @return array{0:string,1:string}
+     */
+    private function estadoDePedidoPagado(Order $order): array
+    {
+        $configurado = trim((string) $this->scopeConfig->getValue('payment/simplified/payment_complete_status'));
+        $config = $order->getConfig();
+        if ($configurado !== '') {
+            foreach ([Order::STATE_PROCESSING, Order::STATE_COMPLETE] as $estado) {
+                if (in_array($configurado, (array) $config->getStateStatuses($estado, false), true)) {
+                    return [$estado, $configurado];
+                }
+            }
+        }
+        $porDefecto = (string) $config->getStateDefaultStatus(Order::STATE_PROCESSING);
+
+        return [Order::STATE_PROCESSING, $porDefecto !== '' ? $porDefecto : Order::STATE_PROCESSING];
+    }
+
+    /**
+     * ¿El cuerpo es la notificación de un cobro pendiente de esta tienda? El pedido
+     * existe, es de Khipu, espera el pago, y el cuerpo trae el token de ese cobro
+     * (`custom`), que solo conocen la tienda y Khipu: no llega al navegador del
+     * comprador. Se compara en tiempo constante.
+     */
+    private function esDeUnCobroPendiente(string $rawBody): bool
+    {
+        $datos = json_decode($rawBody, true);
+        if (!is_array($datos)) {
+            return false;
+        }
+        $incrementId = $datos['transaction_id'] ?? null;
+        $custom = $datos['custom'] ?? null;
+        if (!is_string($incrementId) || $incrementId === '' || strlen($incrementId) > 64
+            || !is_string($custom) || $custom === ''
+        ) {
+            return false;
+        }
+
+        $order = $this->order->loadByIncrementId($incrementId);
+        if (!$order->getId()
+            || !in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)
+        ) {
+            return false;
+        }
+        $payment = $order->getPayment();
+        if (!$payment || $payment->getMethod() !== 'simplified') {
+            return false;
+        }
+        $token = (string) $payment->getAdditionalInformation('khipu_order_token');
+
+        return $token !== '' && hash_equals($token, $custom);
+    }
+
+    private function registrarFirmaQueCalza(): void
+    {
+        try {
+            $this->credentialState->recordSignatureMatch();
+        } catch (\Throwable $e) {
+            $this->khipuLogger->warning('No se pudo borrar el conteo de firmas que no calzan', ['error' => $e->getMessage()]);
+        }
+    }
+
     public function validateKhipuCallback(Order $order, $notificationData, $apiVersion)
     {
         if (!$order || !$order->getIncrementId()) {
-            throw new \Exception('Order #' . $_REQUEST['order_id'] . ' does not exist');
+            throw new Rejection('Order #' . $_REQUEST['order_id'] . ' does not exist');
         }
 
         if ($apiVersion != '3.0') {
-            throw new \Exception('Invalid notification API version.');
+            throw new Rejection('Invalid notification API version.');
         }
 
         if ($notificationData['receiver_id'] != $this->scopeConfig->getValue('payment/simplified/merchant_id')) {
-            throw new \Exception('Invalid receiver ID');
+            throw new Rejection('Invalid receiver ID');
         }
 
         $payment = $order->getPayment();
@@ -247,18 +374,18 @@ class Callback extends Action implements CsrfAwareActionInterface
             $token = (string) $payment->getAdditionalInformation('khipu_order_token');
             $custom = $notificationData['custom'] ?? '';
             if ($token === '' || !is_string($custom) || !hash_equals($token, $custom)) {
-                throw new \Exception('Invalid transaction ID');
+                throw new Rejection('Invalid transaction ID');
             }
         }
 
         if ($notificationData['amount'] != number_format($order->getGrandTotal(),
                 $this->khipuPayment->getDecimalPlaces($order->getOrderCurrencyCode()), '.', '')
         ) {
-            throw new \Exception('Amount mismatch');
+            throw new Rejection('Amount mismatch');
         }
 
         if ($notificationData['currency'] != $order->getOrderCurrencyCode()) {
-            throw new \Exception('Currency mismatch');
+            throw new Rejection('Currency mismatch');
         }
 
         // Khipu reintenta la notificación si no recibe el 200 a tiempo. Si este
@@ -317,12 +444,12 @@ class Callback extends Action implements CsrfAwareActionInterface
         $invoice->save();
         $payment->save();
 
-        $paymentCompleteStatus = $this->scopeConfig->getValue('payment/simplified/payment_complete_status');
+        [$estadoPagado, $statusPagado] = $this->estadoDePedidoPagado($order);
 
-        $order->setState($paymentCompleteStatus, false, "Pago Realizado con Khipu", true);
-        $order->setStatus($order->getConfig()->getStateDefaultStatus($paymentCompleteStatus));
+        $order->setState($estadoPagado);
+        $order->setStatus($statusPagado);
         $order->setIsCustomerNotified(true);
-        $order->addStatusToHistory($paymentCompleteStatus, $responseTxt);
+        $order->addStatusToHistory($statusPagado, $responseTxt);
         if ($conCobroAnterior) {
             $order->addCommentToStatusHistory(__(
                 'Khipu: este pedido se pagó con un cobro anterior, %1 (el cobro guardado era %2). '
@@ -476,7 +603,7 @@ class Callback extends Action implements CsrfAwareActionInterface
      * (400, 403, otro estado, otro pedido, otro monto, sin respuesta) se
      * rechaza sin cambiar el pedido.
      *
-     * @throws \Exception si no se acepta
+     * @throws Rejection si no se acepta
      */
     private function verificarCobroDistinto(Order $order, string $paymentId, string $cobroGuardado): void
     {
@@ -501,8 +628,8 @@ class Callback extends Action implements CsrfAwareActionInterface
                 $contexto + ['http_code' => $httpCode, 'error' => $e->getMessage()]
             );
             throw $definitivo
-                ? new \Exception('Payment id mismatch')
-                : new \Exception('Payment could not be verified, retry later', self::HTTP_RETRY);
+                ? new Rejection('Payment id mismatch')
+                : new Rejection('Payment could not be verified, retry later', self::HTTP_RETRY);
         }
 
         $decimales = $this->khipuPayment->getDecimalPlaces($order->getOrderCurrencyCode());
@@ -529,13 +656,13 @@ class Callback extends Action implements CsrfAwareActionInterface
         // Solo en verificación (todo lo demás calza): todavía no está pagado; Khipu reintenta.
         if ($motivos === ['status verifying']) {
             $this->khipuLogger->warning('Notificación pospuesta: el cobro distinto al guardado sigue en verificación; se pide reintento', $contexto);
-            throw new \Exception('Payment is still verifying, retry later', self::HTTP_RETRY);
+            throw new Rejection('Payment is still verifying, retry later', self::HTTP_RETRY);
         }
         if ($motivos !== []) {
             $this->khipuLogger->warning('Notificación rechazada: el cobro distinto al guardado no calza con el pedido', $contexto + [
                 'motivos' => $motivos,
             ]);
-            throw new \Exception('Payment id mismatch');
+            throw new Rejection('Payment id mismatch');
         }
 
         $this->khipuLogger->info('Pago con un cobro distinto al guardado, confirmado en Khipu', $contexto);

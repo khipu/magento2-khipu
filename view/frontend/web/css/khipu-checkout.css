@@ -1,0 +1,32 @@
+/* Filas de Khipu en el paso de pago: el título y, a su derecha, el ícono del
+   medio. El ícono nunca baja a una línea propia: si no cabe, el título es el
+   que se parte en varias líneas. Todo queda limitado a las filas de Khipu. */
+.khipu-payment-method .payment-method-title .khipu-method-label {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 10px;
+    max-width: calc(100% - 30px);
+    vertical-align: middle;
+}
+
+.khipu-payment-method .khipu-method-label .khipu-method-title {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.khipu-payment-method .khipu-method-label .khipu-method-icon {
+    flex: 0 0 auto;
+    display: block;
+    height: 36px;
+    width: auto;
+    max-width: none;
+    margin: 0;
+}
+
+@media (max-width: 575px) {
+    .khipu-payment-method .khipu-method-label .khipu-method-icon {
+        height: 28px;
+    }
+}

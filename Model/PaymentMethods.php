@@ -14,7 +14,7 @@ use Psr\Log\LoggerInterface;
  * Reglas de los medios de pago de Khipu y consulta de los que tiene la cuenta.
  *
  * El pago embebido (Khipu Web, kws.js) cubre la transferencia simplificada y el
- * QR (LigoPay en Perú, NAVE en Argentina). La transferencia normal no está en
+ * QR (LigoPay en Perú, NAVE en Argentina). La transferencia manual no está en
  * Khipu Web (confirmado por Khipu): siempre redirige. Khipu Web no revisa los
  * medios habilitados de la cuenta, así que antes de abrirlo se confirma aquí
  * que la cuenta todavía tiene el medio elegido.
@@ -37,7 +37,7 @@ class PaymentMethods
      */
     public const KHIPU_WEB_METHODS = [self::SIMPLIFIED_TRANSFER, self::LIGOPAY, self::NAVE];
 
-    /** Ids con que Khipu informa la transferencia normal. */
+    /** Ids con que Khipu informa la transferencia manual. */
     public const REGULAR_TRANSFER_METHODS = ['REGULAR_TRANSFER', 'REGULAR'];
 
     /**
@@ -47,14 +47,14 @@ class PaymentMethods
      * - LigoPay: tope fijo que Ligo aplica a todos sus QR, no modificable
      *   (confirmado por Khipu). 500,00 PEN exactos sí se pueden pagar (probado
      *   en vivo).
-     * - Transferencia normal: solo sobre el corte. Khipu segrega por monto en un
+     * - Transferencia manual: solo sobre el corte. Khipu segrega por monto en un
      *   servicio previo al pago («bill»): bajo el corte deja solo LigoPay, sobre
      *   él solo la transferencia manual, y con un único medio posible abre ese
      *   aunque el cobro pida otro (visto en vivo el 2026-12-01: se elegía la
-     *   transferencia normal y Khipu abría LigoPay).
+     *   transferencia manual y Khipu abría LigoPay).
      *
      * Borde confirmado por Khipu: LigoPay hasta 500 inclusive (monto <= 500) y
-     * transferencia normal solo con más de 500 (monto > 500).
+     * transferencia manual solo con más de 500 (monto > 500).
      */
     public const LIGOPAY_MAX_PEN = ['amount' => 500, 'inclusive' => true];            // LigoPay ≤ 500
     public const REGULAR_TRANSFER_MIN_PEN = ['amount' => 500, 'inclusive' => false];  // manual > 500
@@ -91,7 +91,7 @@ class PaymentMethods
     }
 
     /**
-     * Si el medio es la transferencia normal: no está en Khipu Web y se cobra
+     * Si el medio es la transferencia manual: no está en Khipu Web y se cobra
      * distinto (ver Simplified::mandatoryPaymentMethod).
      */
     public static function isRegularTransfer(?string $methodId): bool
@@ -101,7 +101,7 @@ class PaymentMethods
 
     /**
      * Rango de monto del medio, o null si no tiene (hoy LigoPay y la
-     * transferencia normal, en soles). `min` o `max` en null: sin ese borde.
+     * transferencia manual, en soles). `min` o `max` en null: sin ese borde.
      *
      * @return array{currency:string,min:?int,min_inclusive:bool,max:?int,max_inclusive:bool}|null
      */

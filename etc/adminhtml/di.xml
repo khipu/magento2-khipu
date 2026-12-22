@@ -3,4 +3,13 @@
     <type name="Magento\Sales\Block\Adminhtml\Order\View\Info">
         <plugin name="custom_block_add" type="Khipu\Payment\Plugin\Block\Adminhtml\SalesOrderViewInfo" sortOrder="10" />
     </type>
+    <!-- Avisos que no se descartan mientras dure el problema (API Key rechazada, Secret que no calza). -->
+    <type name="Magento\Framework\Notification\MessageList">
+        <arguments>
+            <argument name="messages" xsi:type="array">
+                <item name="khipu_api_key_rejected" xsi:type="string">Khipu\Payment\Model\System\Message\ApiKeyRejected</item>
+                <item name="khipu_secret_mismatch" xsi:type="string">Khipu\Payment\Model\System\Message\SecretMismatch</item>
+            </argument>
+        </arguments>
+    </type>
 </config>

@@ -51,7 +51,7 @@ class MethodsTableMergerTest extends TestCase
         $this->assertTrue($m['REGULAR']['active']);
         $this->assertSame('Transferencia simplificada', $m['SIMPLIFIED_TRANSFER']['title']);
         $this->assertSame('LigoPay', $m['LIGOPAY']['title']);
-        $this->assertSame('Transferencia normal', $m['REGULAR']['title']);
+        $this->assertSame('Transferencia manual', $m['REGULAR']['title']);
         $this->assertSame('embedded', $m['SIMPLIFIED_TRANSFER']['mode']);
         $this->assertSame('embedded', $m['LIGOPAY']['mode']);
         $this->assertSame('redirect', $m['REGULAR']['mode']);
@@ -71,7 +71,7 @@ class MethodsTableMergerTest extends TestCase
             ['SIMPLIFIED_TRANSFER', 'REGULAR_TRANSFER', 'LIGOPAY'],
             array_column($tabla['methods'], 'id')
         );
-        $this->assertSame('Transferencia normal', $tabla['methods'][1]['title']);
+        $this->assertSame('Transferencia manual', $tabla['methods'][1]['title']);
     }
 
     public function testDebitoDirectoNoEntraALaTabla(): void

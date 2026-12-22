@@ -17,7 +17,7 @@ class MethodsTableMerger
 
     /**
      * Medios que se pueden pagar embebidos (Khipu Web): la simplificada y el
-     * QR. El resto (la transferencia normal, o un medio que el plugin no
+     * QR. El resto (la transferencia manual, o un medio que el plugin no
      * conoce) siempre redirige, diga lo que diga la tabla guardada o el
      * formulario.
      */
@@ -29,8 +29,17 @@ class MethodsTableMerger
         'SIMPLIFIED_TRANSFER' => 'Transferencia simplificada',
         'LIGOPAY' => 'LigoPay',
         'NAVE' => 'Pago por QR',
-        'REGULAR' => 'Transferencia normal',
-        'REGULAR_TRANSFER' => 'Transferencia normal',
+        'REGULAR' => 'Transferencia manual',
+        'REGULAR_TRANSFER' => 'Transferencia manual',
+    ];
+
+    /**
+     * Nombres por defecto de versiones anteriores, por medio. Una fila guardada
+     * con uno de estos nombres no fue personalizada por el comercio.
+     */
+    private const PREVIOUS_DEFAULT_TITLES = [
+        'REGULAR' => ['Transferencia normal'],
+        'REGULAR_TRANSFER' => ['Transferencia normal'],
     ];
 
     /** Medios que Khipu informa pero el plugin no ofrece: no entran a la tabla ni al checkout. */
@@ -62,7 +71,7 @@ class MethodsTableMerger
      * redirección solo si el comercio tenía apagado el embebido en 2.7.x. Una
      * fila nueva de QR parte embebida aunque la simplificada esté en
      * redirección o la cuenta no la tenga. Las filas que no admiten embebido
-     * (la transferencia normal) quedan siempre en redirección.
+     * (la transferencia manual) quedan siempre en redirección.
      *
      * @param array|null $actual tabla guardada (o null)
      * @param array $deKhipu list<array{id:string,name:string,logo_url:string}>
@@ -197,6 +206,28 @@ class MethodsTableMerger
             $id = is_array($fila) ? (string)($fila['id'] ?? '') : '';
             if ($id !== self::SIMPLIFIED_TRANSFER && self::admiteEmbebido($id)) {
                 $tabla['methods'][$i]['mode'] = self::MODE_EMBEDDED;
+            }
+        }
+
+        return $tabla;
+    }
+
+    /**
+     * Pone el nombre por defecto actual en las filas que todavía tienen el
+     * nombre por defecto de una versión anterior. La comparación es exacta: un
+     * nombre que el comercio escribió (aunque se parezca) queda como está.
+     * Pura: devuelve la tabla, no guarda nada.
+     */
+    public static function titulosPorDefectoAlDia(array $tabla): array
+    {
+        foreach ((array)($tabla['methods'] ?? []) as $i => $fila) {
+            if (!is_array($fila)) {
+                continue;
+            }
+            $id = (string)($fila['id'] ?? '');
+            $titulo = $fila['title'] ?? null;
+            if (is_string($titulo) && in_array($titulo, self::PREVIOUS_DEFAULT_TITLES[$id] ?? [], true)) {
+                $tabla['methods'][$i]['title'] = self::DEFAULT_TITLES[$id];
             }
         }
 

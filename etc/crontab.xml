@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:module:Magento_Cron:etc/crontab.xsd">
+    <group id="default">
+        <!-- Solo consulta a Khipu cuando toca: con una API Key rechazada (cada 5 min durante la primera hora, después cada hora) o con un primer rechazo anotado. -->
+        <job name="khipu_recheck_api_key" instance="Khipu\Payment\Cron\RecheckApiKey" method="execute">
+            <schedule>*/5 * * * *</schedule>
+        </job>
+    </group>
+</config>

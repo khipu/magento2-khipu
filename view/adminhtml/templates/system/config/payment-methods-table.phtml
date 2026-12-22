@@ -4,18 +4,30 @@
  * @var \Magento\Framework\Escaper $escaper
  */
 $tabla = $block->getTabla();
+// Los avisos se calculan con la tabla guardada, que es la que usa el checkout.
+$guardada = $block->getTablaGuardada();
 $nombre = $block->getFieldName();
 $nuevaFlag = \Khipu\Payment\Model\Config\MethodsTableMerger::NEW_FLAG;
 $esNueva = static fn(array $fila): bool => ($fila[$nuevaFlag] ?? false) === true;
 ?>
+<?php if ($block->apiKeyRechazada()): ?>
+    <p class="message message-error" data-role="khipu-aviso-key-rechazada"><?= $escaper->escapeHtml(__('Khipu rechazó la API Key guardada, así que no se consultaron los medios de pago de tu cuenta. Revisa que sea una API Key vigente de tu cuenta de Khipu (no el Secret) y guarda de nuevo.')) ?></p>
+<?php elseif ($block->consultaFallida()): ?>
+    <p class="message message-warning" data-role="khipu-aviso-sin-consulta"><?= $escaper->escapeHtml(__('No se pudo consultar a Khipu los medios de pago de tu cuenta. Se muestra lo último que se conoce; vuelve a abrir esta página en unos minutos.')) ?></p>
+<?php endif; ?>
 <?php if ($tabla === null): ?>
-    <p class="note"><span><?= $escaper->escapeHtml(__('Aprieta «Conectar» para traer los medios de pago de tu cuenta Khipu.')) ?></span></p>
+    <p class="note"><span><?= $escaper->escapeHtml(__('Ingresa tus credenciales de Khipu y guarda la configuración para traer los medios de pago de tu cuenta.')) ?></span></p>
 <?php else: ?>
-    <?php if ($block->merchantCambio($tabla)): ?>
-        <p class="message message-warning"><?= $escaper->escapeHtml(__('El Merchant_ID cambió desde la última conexión. Aprieta «Conectar» para actualizar los medios; mientras tanto Khipu no aparece en el checkout.')) ?></p>
+    <?php if ($block->tablaSinGuardar($tabla, $guardada)): ?>
+        <p class="message message-warning" data-role="khipu-aviso-sin-guardar"><?= $escaper->escapeHtml(__('Estos medios de pago aún no están guardados: guarda la configuración para aplicarlos. Mientras tanto el checkout muestra el botón único de Khipu.')) ?></p>
+    <?php elseif ($block->merchantCambio($guardada)): ?>
+        <p class="message message-warning"><?= $escaper->escapeHtml(__('El Merchant_ID cambió desde la última conexión. Guarda la configuración para actualizar los medios; mientras tanto Khipu no aparece en el checkout.')) ?></p>
     <?php endif; ?>
     <?php if (array_filter((array)$tabla['methods'], static fn($fila) => is_array($fila) && $esNueva($fila))): ?>
-        <p class="message message-notice" data-role="khipu-aviso-nuevos"><?= $escaper->escapeHtml(__('Khipu habilitó medios de pago nuevos en tu cuenta. No se muestran en el checkout hasta que los actives aquí y guardes.')) ?></p>
+        <p class="message message-notice" data-role="khipu-aviso-nuevos"><?= $escaper->escapeHtml(__('Khipu habilitó medios de pago nuevos en tu cuenta. No se muestran en el checkout hasta que los actives aquí y guardes la configuración.')) ?></p>
+    <?php endif; ?>
+    <?php if (!(array)$tabla['methods']): ?>
+        <p class="note" data-role="khipu-nota-sin-filas"><span><?= $escaper->escapeHtml(__('No hay medios de pago para mostrar. Vuelve a abrir esta página en unos minutos; si sigue así, revisa en tu cuenta de Khipu qué medios tienes habilitados.')) ?></span></p>
     <?php endif; ?>
     <table class="admin__table-secondary" id="khipu-payment-methods">
         <thead>
@@ -84,7 +96,7 @@ $esNueva = static fn(array $fila): bool => ($fila[$nuevaFlag] ?? false) === true
         <?php endforeach; ?>
         </tbody>
     </table>
-    <p class="note"><span><?= $escaper->escapeHtml(__('Embebido abre Khipu dentro de tu tienda, sin salir del checkout. En redirección el comprador paga en el sitio de Khipu. Embebido no funciona para «Transferencia normal»: ese medio de pago siempre va por redirección.')) ?></span></p>
+    <p class="note"><span><?= $escaper->escapeHtml(__('Embebido abre Khipu dentro de tu tienda, sin salir del checkout. En redirección el comprador paga en el sitio de Khipu. Embebido no funciona para «Transferencia manual»: ese medio de pago siempre va por redirección.')) ?></span></p>
     <p class="note"><span><?= $escaper->escapeHtml(__('En el checkout cada medio se muestra como «Khipu - Nombre del medio».')) ?></span></p>
     <p class="note"><span><?= $escaper->escapeHtml(__(
         'Última consulta a Khipu: %1 · %2 medios',

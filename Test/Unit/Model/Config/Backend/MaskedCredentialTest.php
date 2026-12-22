@@ -5,17 +5,33 @@ namespace Khipu\Payment\Test\Unit\Model\Config\Backend;
 
 use Khipu\Payment\Block\Adminhtml\System\Config\Form\Element\MaskedCredential as CampoEnmascarado;
 use Khipu\Payment\Model\Config\Backend\MaskedCredential;
+use Khipu\Payment\Model\Config\CredentialChanges;
+use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Event\ManagerInterface;
 use PHPUnit\Framework\TestCase;
 
 class MaskedCredentialTest extends TestCase
 {
-    private function guardar(string $valor): MaskedCredential
+    /** Rutas que el campo anotó como cambiadas al guardar. */
+    private array $anotados = [];
+
+    private function guardar(string $valor, ?string $anterior = 'key-anterior', string $path = 'payment/simplified/api_key'): MaskedCredential
     {
+        $this->anotados = [];
+        $cambios = $this->createMock(CredentialChanges::class);
+        $cambios->method('note')->willReturnCallback(function (string $ruta) {
+            $this->anotados[] = $ruta;
+        });
+        $config = $this->createMock(ScopeConfigInterface::class);
+        $config->method('getValue')->willReturn($anterior);
+
         $campo = (new \ReflectionClass(MaskedCredential::class))->newInstanceWithoutConstructor();
-        $eventos = new \ReflectionProperty($campo, '_eventManager');
-        $eventos->setAccessible(true);
-        $eventos->setValue($campo, $this->createMock(ManagerInterface::class));
+        foreach (['_eventManager' => $this->createMock(ManagerInterface::class), '_config' => $config, 'changes' => $cambios] as $prop => $v) {
+            $r = new \ReflectionProperty($campo, $prop);
+            $r->setAccessible(true);
+            $r->setValue($campo, $v);
+        }
+        $campo->setPath($path);
         $campo->setValue($valor);
 
         $campo->beforeSave();
@@ -25,7 +41,12 @@ class MaskedCredentialTest extends TestCase
 
     public static function enmascarados(): array
     {
-        return ['como lo pinta el panel' => ['******'], 'un asterisco' => ['*'], 'más asteriscos' => ['**********']];
+        return [
+            'como lo pinta el panel' => ['******'],
+            'un asterisco' => ['*'],
+            'más asteriscos' => ['**********'],
+            'con espacios alrededor' => [' ****** '],
+        ];
     }
 
     /**
@@ -43,9 +64,30 @@ class MaskedCredentialTest extends TestCase
     {
         return [
             'API key nueva' => ['8b6e2c1a-0f3d-4e5b-9a7c-1d2e3f4a5b6c'],
-            'con asteriscos y algo más' => ['abc***'],
-            'asteriscos con espacio' => ['****** '],
+            'con asteriscos al final' => ['abc***'],
         ];
+    }
+
+    public static function pegadosSobreLaMascara(): array
+    {
+        return [
+            'valor después de la máscara' => ['******8b6e2c1a-0f3d', '8b6e2c1a-0f3d'],
+            'con espacios' => ["  ******8b6e2c1a-0f3d \n", '8b6e2c1a-0f3d'],
+            'un asterisco delante' => ['*abc', 'abc'],
+            'solo espacios alrededor' => [' key-nueva ', 'key-nueva'],
+        ];
+    }
+
+    /**
+     * Se pegó la credencial sin borrar los asteriscos del campo: se guarda solo
+     * la credencial. @dataProvider pegadosSobreLaMascara
+     */
+    public function testAsteriscosDelanteNoSeGuardan(string $enviado, string $guardado): void
+    {
+        $campo = $this->guardar($enviado);
+
+        $this->assertTrue($campo->isSaveAllowed());
+        $this->assertSame($guardado, $campo->getValue());
     }
 
     /** Un valor nuevo reemplaza al guardado. @dataProvider nuevos */
@@ -55,6 +97,42 @@ class MaskedCredentialTest extends TestCase
 
         $this->assertTrue($campo->isSaveAllowed());
         $this->assertSame($valor, $campo->getValue());
+    }
+
+    /** Un valor nuevo queda anotado como cambio, con la ruta del campo. */
+    public function testUnValorNuevoSeAnotaComoCambio(): void
+    {
+        $this->guardar('key-nueva', 'key-anterior', 'payment/simplified/merchant_secret');
+
+        $this->assertSame(['payment/simplified/merchant_secret'], $this->anotados);
+    }
+
+    public static function sinCambio(): array
+    {
+        return [
+            'enmascarado' => ['******'],
+            'el mismo valor' => ['key-anterior'],
+            'el mismo valor con espacios' => [' key-anterior '],
+            'el mismo valor pegado sobre la máscara' => ['******key-anterior'],
+        ];
+    }
+
+    /** Sin tocar el campo, o con el mismo valor, no hay cambio que anotar. @dataProvider sinCambio */
+    public function testSinValorNuevoNoSeAnotaCambio(string $enviado): void
+    {
+        $this->guardar($enviado, 'key-anterior');
+
+        $this->assertSame([], $this->anotados);
+    }
+
+    /** Borrar la credencial también es un cambio; guardar vacío sobre vacío, no. */
+    public function testBorrarLaCredencialEsUnCambio(): void
+    {
+        $this->guardar('', 'key-anterior');
+        $this->assertSame(['payment/simplified/api_key'], $this->anotados);
+
+        $this->guardar('', null);
+        $this->assertSame([], $this->anotados);
     }
 
     /** Vacío borra la credencial, como el campo cifrado de Magento. */

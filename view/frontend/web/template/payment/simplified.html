@@ -5,13 +5,18 @@
  */
 -->
 <!-- ko foreach: khipuMethods -->
-<div class="payment-method" data-bind="css: {'_active': $parent.isKhipuMethodChecked(id)}">
+<div class="payment-method khipu-payment-method" data-bind="css: {'_active': $parent.isKhipuMethodChecked(id)}">
     <div class="payment-method-title field choice">
         <input type="radio"
                name="payment[method]"
                class="radio"
                data-bind="attr: {'id': 'simplified_' + id, 'value': $parent.getCode()}, checkedValue: true, checked: $parent.isKhipuMethodChecked(id), click: $parent.selectKhipuMethod.bind($parent, $data), visible: $parent.isKhipuRadioVisible()"/>
-        <label data-bind="attr: {'for': 'simplified_' + id}" class="label"><span data-bind="text: title"></span></label>
+        <label data-bind="attr: {'for': 'simplified_' + id}" class="label khipu-method-label">
+            <span class="khipu-method-title" data-bind="text: title"></span>
+            <!-- ko if: $data.icon -->
+            <img class="khipu-method-icon" alt="" width="120" height="36" data-bind="attr: {src: $data.icon}"/>
+            <!-- /ko -->
+        </label>
     </div>
     <!-- ko if: $parent.isKhipuMethodChecked(id) -->
     <div class="payment-method-content">

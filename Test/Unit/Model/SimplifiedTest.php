@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Khipu\Payment\Test\Unit\Model;
 
+use Khipu\Payment\Model\Credentials\CredentialState;
 use Khipu\Payment\Model\Config\MethodsTable;
 use Khipu\Payment\Model\PaymentMethods;
 use Khipu\Payment\Model\Refund\ErrorTranslator;
@@ -25,6 +26,9 @@ use Psr\Log\LoggerInterface;
 
 class SimplifiedTest extends TestCase
 {
+    /** @var CredentialState&\PHPUnit\Framework\MockObject\MockObject */
+    private $credentialState;
+
     private Simplified $method;
 
     private RefundService&MockObject $refundService;
@@ -52,6 +56,8 @@ class SimplifiedTest extends TestCase
         $this->inyectar('paymentMethods', $this->paymentMethods);
         $this->methodsTable = $this->createMock(MethodsTable::class);
         $this->inyectar('methodsTable', $this->methodsTable);
+        $this->credentialState = $this->createMock(CredentialState::class);
+        $this->inyectar('credentialState', $this->credentialState);
     }
 
     private function inyectar(string $propiedad, $valor): void
@@ -1036,7 +1042,7 @@ class SimplifiedTest extends TestCase
         $this->method->assignData($this->datosDelCheckout([]));
     }
 
-    /** Recién actualizado, sin apretar "Conectar": botón único como en 2.7.0. */
+    /** Recién actualizado, sin traer los medios de la cuenta: botón único como en 2.7.0. */
     public function testSinTablaConectadaKhipuSigueEnElCheckout(): void
     {
         $this->methodsTable->method('isConfigured')->willReturn(false);
@@ -1399,5 +1405,162 @@ class SimplifiedTest extends TestCase
         $cobro = $this->cuerpoDe('getKhipuRequest');
         $this->assertStringContainsString('$token = self::nuevoToken();', $cobro);
         $this->assertDoesNotMatchRegularExpression('/\\b(mt_)?rand\\(|md5\\(|uniqid\\(/', $cobro);
+    }
+
+    /** API Key rechazada: Khipu no se ofrece, aunque haya medios activos que sirvan. */
+    public function testConLaApiKeyRechazadaKhipuNoSeOfrece(): void
+    {
+        $this->checkoutCon([$this->fila('SIMPLIFIED_TRANSFER', Simplified::MODE_EMBEDDED)]);
+        $this->credentialState->method('isApiKeyRejected')->willReturn(true);
+
+        $this->assertFalse($this->method->isAvailable($this->carro('PEN', 100)));
+    }
+
+    /** Sin tabla (botón único) también se oculta. */
+    public function testConLaApiKeyRechazadaYSinTablaKhipuNoSeOfrece(): void
+    {
+        $this->configuracion(['payment/simplified/active' => '1']);
+        $this->inyectar('_eventManager', $this->createMock(EventManagerInterface::class));
+        $this->methodsTable->method('isConfigured')->willReturn(false);
+        $this->credentialState->method('isApiKeyRejected')->willReturn(true);
+
+        $this->assertFalse($this->method->isAvailable($this->carro('CLP', 1000)));
+    }
+
+    /** @dataProvider codigosAlCrearElCobro */
+    public function testUn401O403AlCrearElCobroSeConfirma(int $codigo, bool $confirma): void
+    {
+        $this->refundService->expects($confirma ? $this->once() : $this->never())
+            ->method('confirmApiKeyRejection')->with('POST /v3/payments', $codigo);
+
+        $r = new \ReflectionMethod(Simplified::class, 'revisarRechazoDeApiKey');
+        $r->setAccessible(true);
+        $r->invoke($this->method, $codigo);
+    }
+
+    public static function codigosAlCrearElCobro(): array
+    {
+        return [
+            '403' => [403, true],
+            '401' => [401, true],
+            '400' => [400, false],
+            '500' => [500, false],
+            'sin respuesta' => [0, false],
+            '200' => [200, false],
+        ];
+    }
+
+    // ------------------------------------------------------------------
+    // Largo de subject y body
+    // ------------------------------------------------------------------
+
+    public function testRecortarDejaIgualUnTextoQueCabe(): void
+    {
+        $this->assertSame('Tienda Carro #000000088', Simplified::recortar('Tienda Carro #000000088', Simplified::SUBJECT_MAX));
+        $this->assertSame('', Simplified::recortar('', 10));
+    }
+
+    public function testRecortarCuentaCaracteresYNoBytes(): void
+    {
+        $texto = str_repeat('ñ', 300);
+
+        $recortado = Simplified::recortar($texto, Simplified::SUBJECT_MAX);
+
+        $this->assertSame(255, mb_strlen($recortado, 'UTF-8'));
+        $this->assertSame(str_repeat('ñ', 255), $recortado);
+        $this->assertTrue(mb_check_encoding($recortado, 'UTF-8'));
+    }
+
+    public function testLosLimitesSonLosDeLaApi(): void
+    {
+        $this->assertSame(255, Simplified::SUBJECT_MAX);
+        $this->assertSame(5120, Simplified::BODY_MAX);
+        $this->assertSame(5120, mb_strlen(Simplified::recortar(str_repeat('1 × Producto, ', 1000), Simplified::BODY_MAX)));
+    }
+
+    /** getKhipuRequest recorta subject y body con esos límites (crea el cobro con curl, así que se revisa el código). */
+    public function testElCobroSeCreaConSubjectYBodyRecortados(): void
+    {
+        $cobro = $this->cuerpoDe('getKhipuRequest');
+
+        $this->assertMatchesRegularExpression("/'subject' => self::recortar\\(.*?self::SUBJECT_MAX\\s*\\)/s", $cobro);
+        $this->assertStringContainsString("'body' => self::recortar(join(', ', \$description), self::BODY_MAX)", $cobro);
+    }
+
+    // ------------------------------------------------------------------
+    // URL de cancelación
+    // ------------------------------------------------------------------
+
+    private function ordenConTokenDeCancelacion(?string $token): Order&MockObject
+    {
+        $payment = $this->createMock(Payment::class);
+        $payment->method('getAdditionalInformation')->willReturnCallback(
+            static fn($key = null) => $key === Simplified::INFO_CANCEL_TOKEN ? $token : null
+        );
+        $order = $this->createMock(Order::class);
+        $order->method('getPayment')->willReturn($payment);
+
+        return $order;
+    }
+
+    public function testLaUrlDeCancelacionLlevaElTokenDelPedido(): void
+    {
+        $url = $this->createMock(\Magento\Framework\UrlInterface::class);
+        $url->expects($this->once())->method('getUrl')
+            ->with('checkout/onepage/failure', ['_query' => ['khipu_cancel' => 'a3f1c0de']])
+            ->willReturn('https://tienda.test/checkout/onepage/failure/?khipu_cancel=a3f1c0de');
+        $this->inyectar('urlBuilder', $url);
+
+        $this->assertSame(
+            'https://tienda.test/checkout/onepage/failure/?khipu_cancel=a3f1c0de',
+            $this->method->cancelUrl($this->ordenConTokenDeCancelacion('a3f1c0de'))
+        );
+    }
+
+    /** Un pedido cuyo cobro se creó con una versión anterior no tiene token: URL sin parámetros. */
+    public function testLaUrlDeCancelacionDeUnPedidoSinTokenNoLlevaParametros(): void
+    {
+        $url = $this->createMock(\Magento\Framework\UrlInterface::class);
+        $url->expects($this->once())->method('getUrl')->with('checkout/onepage/failure')
+            ->willReturn('https://tienda.test/checkout/onepage/failure/');
+        $this->inyectar('urlBuilder', $url);
+
+        $this->assertSame(
+            'https://tienda.test/checkout/onepage/failure/',
+            $this->method->cancelUrl($this->ordenConTokenDeCancelacion(null))
+        );
+    }
+
+    /** El cobro nuevo guarda el token antes de armar la cancel_url, y no reemplaza uno que ya existe. */
+    public function testElCobroNuevoGuardaElTokenDeCancelacionYLoMandaEnLaCancelUrl(): void
+    {
+        $cobro = $this->cuerpoDe('getKhipuRequest');
+
+        $this->assertStringContainsString("'cancel_url' => \$this->cancelUrl(\$order)", $cobro);
+        $this->assertStringContainsString(
+            "if ((string) \$payment->getAdditionalInformation(self::INFO_CANCEL_TOKEN) === '')",
+            $cobro
+        );
+        $this->assertLessThan(
+            strpos($cobro, "'cancel_url' =>"),
+            strpos($cobro, 'setAdditionalInformation(self::INFO_CANCEL_TOKEN, self::nuevoToken())')
+        );
+    }
+
+    /**
+     * PHP 8.4: un parámetro con tipo y valor por defecto null declara el tipo
+     * como nullable (la reflexión no distingue el caso implícito, así que se
+     * revisa el código).
+     */
+    public function testNoHayParametrosNulosImplicitos(): void
+    {
+        $codigo = (string) file_get_contents((new \ReflectionClass(Simplified::class))->getFileName());
+
+        $this->assertSame(
+            0,
+            preg_match('/[(,]\s*(?!\?)[A-Za-z_\\\\][A-Za-z0-9_\\\\|]*\s+\$\w+\s*=\s*null\b/', $codigo, $m),
+            'Parámetro nulo implícito: ' . ($m[0] ?? '')
+        );
+        $this->assertStringNotContainsString('curl_close(', $codigo);
     }
 }

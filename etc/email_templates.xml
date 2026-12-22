@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:module:Magento_Email:etc/email_templates.xsd">
+    <template id="khipu_api_key_rejected" label="Khipu: API Key rechazada" file="api_key_rejected.html" type="html" module="Khipu_Payment" area="frontend"/>
+</config>
