@@ -110,4 +110,36 @@ class PaymentMethodsTableTest extends TestCase
         $this->assertFalse($bloque->apiKeyRechazada());
         $this->assertTrue($bloque->apiKeyRechazada());
     }
+
+    public function testSabeSiHayUnRechazoAnotado(): void
+    {
+        $bloque = $this->bloque();
+        $this->connector->method('apiKeyRejectionPending')->willReturnOnConsecutiveCalls(false, true);
+
+        $this->assertFalse($bloque->rechazoAnotado());
+        $this->assertTrue($bloque->rechazoAnotado());
+    }
+
+    /**
+     * Orden de los avisos del panel: la marca gana, después el rechazo anotado
+     * y solo al final «no se pudo consultar». Con un rechazo anotado no se
+     * muestra el de consulta fallida, que daría a entender que Khipu no respondió.
+     */
+    public function testElRechazoAnotadoReemplazaAlAvisoDeConsultaFallida(): void
+    {
+        $phtml = (string) file_get_contents(
+            dirname(__DIR__, 6) . '/view/adminhtml/templates/system/config/payment-methods-table.phtml'
+        );
+        $marca = strpos($phtml, "if (\$block->apiKeyRechazada())");
+        $anotado = strpos($phtml, "elseif (\$block->rechazoAnotado())");
+        $fallida = strpos($phtml, "elseif (\$block->consultaFallida())");
+
+        $this->assertNotFalse($marca);
+        $this->assertNotFalse($anotado);
+        $this->assertNotFalse($fallida);
+        $this->assertLessThan($anotado, $marca);
+        $this->assertLessThan($fallida, $anotado);
+        $this->assertStringContainsString('data-role="khipu-aviso-rechazo-anotado"', $phtml);
+        $this->assertStringNotContainsString('no se consultaron los medios', $phtml);
+    }
 }

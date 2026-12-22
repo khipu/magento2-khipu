@@ -442,8 +442,8 @@ class CredentialStateTest extends TestCase
         $this->assertNull($estado->pendingRejection());
     }
 
-    /** Guardar el panel marca de inmediato y descarta lo anotado. */
-    public function testMarcarDeInmediatoBorraLoAnotado(): void
+    /** Marcar descarta lo anotado: con la marca, el primer rechazo ya no hace falta. */
+    public function testMarcarBorraLoAnotado(): void
     {
         $estado = $this->estado();
         $estado->noteRejection(403, 'POST /v3/payments', $this->huellaActual());
@@ -501,5 +501,19 @@ class CredentialStateTest extends TestCase
         ));
 
         $this->estado()->noteRejection(403, 'POST /v3/payments', $this->huellaActual());
+    }
+
+    /** La marca es de un par de credenciales: otras (las de un sitio web con su propia API Key) no están marcadas. */
+    public function testLaMarcaEsSoloDeLasCredencialesRechazadas(): void
+    {
+        $estado = $this->estado();
+        $this->assertFalse($estado->isApiKeyRejectedFor('505127', 'KEY-1'));
+
+        $estado->markApiKeyRejected(403, 'POST /v3/payments', $this->huellaActual());
+
+        $this->assertTrue($estado->isApiKeyRejectedFor('505127', 'KEY-1'));
+        $this->assertTrue($estado->isApiKeyRejectedFor(' 505127 ', 'KEY-1'));
+        $this->assertFalse($estado->isApiKeyRejectedFor('505127', 'KEY-DEL-SITIO'));
+        $this->assertFalse($estado->isApiKeyRejectedFor('999999', 'KEY-1'));
     }
 }

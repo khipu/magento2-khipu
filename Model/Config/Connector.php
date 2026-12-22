@@ -34,6 +34,8 @@ class Connector
     public const ACCEPTED = 'accepted';
     /** Khipu rechazó la API Key. */
     public const REJECTED = 'rejected';
+    /** Khipu rechazó la API Key, pero todavía no está marcada: se vuelve a comprobar. */
+    public const REJECTED_PENDING = 'rejected_pending';
     /** Khipu no respondió o respondió con otro error. */
     public const UNAVAILABLE = 'unavailable';
     /** Falta alguna de las tres credenciales. */
@@ -108,19 +110,25 @@ class Connector
     }
 
     /**
-     * La API Key guardada está marcada como rechazada: el panel no consulta y
-     * muestra ese aviso en vez del de «no se pudo consultar».
+     * La API Key guardada está marcada como rechazada: el panel muestra ese
+     * aviso en vez del de «no se pudo consultar».
      */
     public function apiKeyRejected(): bool
     {
         return $this->credentials->isApiKeyRejected();
     }
 
+    /** Hay un rechazo de la API Key guardada anotado, todavía sin marca. */
+    public function apiKeyRejectionPending(): bool
+    {
+        return !$this->credentials->isApiKeyRejected() && $this->credentials->pendingRejection() !== null;
+    }
+
     /**
      * Lista de medios de la cuenta configurada. Se consulta a Khipu en cada
      * llamada; si Khipu falla se entrega la última lista buena de esas mismas
-     * credenciales. Con la API Key marcada como rechazada no se consulta. Null
-     * sin credenciales o sin lista.
+     * credenciales. Con la API Key marcada como rechazada también se consulta:
+     * si Khipu ya la acepta, la marca se borra. Null sin credenciales o sin lista.
      *
      * Con $consultar en false nunca se llama a Khipu: se entrega la última
      * lista buena en caché. Lo usa el guardado de la tabla, que corre con las
@@ -139,7 +147,9 @@ class Connector
         }
 
         $clave = self::cacheKey($merchantId, $apiKey);
-        if (!$consultar || $this->credentials->isApiKeyRejected()) {
+        // Con la API Key marcada como rechazada también se consulta: si Khipu
+        // ya la acepta, la marca se borra aquí aunque el cron no esté corriendo.
+        if (!$consultar) {
             return $this->ultimaBuena($clave);
         }
 
@@ -185,9 +195,9 @@ class Connector
         try {
             // El comercio acaba de guardar y espera la respuesta de ahora.
             // La API Key es la configurada, así que un rechazo pasa por la
-            // confirmación de Service (segunda consulta) y, al ser el guardado
-            // del panel, deja la marca en el momento.
-            $deKhipu = $this->service->getPaymentMethods($merchantId, self::TIMEOUT, $apiKey, true);
+            // confirmación de Service (segunda consulta) y queda anotado, igual
+            // que fuera del panel: la marca la deja otro rechazo más adelante.
+            $deKhipu = $this->service->getPaymentMethods($merchantId, self::TIMEOUT, $apiKey);
             if (self::sinMediosQueOfrecer($deKhipu)) {
                 // Una respuesta sin medios no reemplaza la tabla ni la última lista buena.
                 throw new RefundException('Khipu respondió sin medios de pago', 0);
@@ -199,12 +209,17 @@ class Connector
                 ['merchant_id' => $merchantId, 'http_code' => $e->getHttpCode(), 'error' => $e->getMessage()]
             );
 
-            // Solo cuenta como rechazo el que Service confirmó y dejó marcado: una
-            // respuesta de rechazo suelta puede ser pasajera.
-            return CredentialState::isRejection($e->getHttpCode(), $e->getRawBody())
-                && $this->credentials->isApiKeyRejected()
-                ? self::REJECTED
-                : self::UNAVAILABLE;
+            // Solo cuenta como rechazo el que Service confirmó: una respuesta de
+            // rechazo suelta puede ser pasajera. Confirmado, queda anotado; con la
+            // marca ya puesta (un rechazo anterior) Khipu ya no se ofrece.
+            if (!CredentialState::isRejection($e->getHttpCode(), $e->getRawBody())) {
+                return self::UNAVAILABLE;
+            }
+            if ($this->credentials->isApiKeyRejected()) {
+                return self::REJECTED;
+            }
+
+            return $this->credentials->pendingRejection() !== null ? self::REJECTED_PENDING : self::UNAVAILABLE;
         }
 
         $this->methodsTable->save(

@@ -787,35 +787,6 @@ class ServiceTest extends TestCase
         $this->assertFalse($this->serviceConCredenciales()->confirmApiKeyRejection('POST /v3/payments', 403));
     }
 
-    /** Al guardar el panel, un rechazo confirmado deja la marca en el momento. */
-    public function testAlGuardarElPanelElRechazoConfirmadoMarcaDeInmediato(): void
-    {
-        $this->http->method('getStatus')->willReturn(403);
-        $this->http->method('getBody')->willReturn('');
-        $this->http->expects($this->exactly(2))->method('get');
-        $this->credenciales->expects($this->never())->method('noteRejection');
-        $this->credenciales->expects($this->once())->method('markApiKeyRejected')->with(
-            403,
-            'GET /v3/merchants/{id}/paymentMethods',
-            CredentialState::fingerprint('505127', 'KEY-1')
-        );
-
-        $this->expectException(RefundException::class);
-        $this->serviceConCredenciales()->getPaymentMethods('505127', 10, 'KEY-1', true);
-    }
-
-    /** Tampoco al guardar el panel marca un 403 suelto. */
-    public function testAlGuardarElPanelUnRechazoSinConfirmarNoMarca(): void
-    {
-        $this->http->method('getStatus')->willReturnOnConsecutiveCalls(403, 200);
-        $this->http->method('getBody')->willReturnOnConsecutiveCalls('', '{"paymentMethods":[]}');
-        $this->credenciales->expects($this->never())->method('markApiKeyRejected');
-        $this->credenciales->expects($this->never())->method('noteRejection');
-
-        $this->expectException(RefundException::class);
-        $this->serviceConCredenciales()->getPaymentMethods('505127', 10, 'KEY-1', true);
-    }
-
     /** El aviso y el log nombran la ruta, nunca las cabeceras de la llamada. */
     public function testLoQueSeAnotaNoLlevaCabecerasNiLaApiKey(): void
     {

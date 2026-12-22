@@ -11,7 +11,9 @@ $nuevaFlag = \Khipu\Payment\Model\Config\MethodsTableMerger::NEW_FLAG;
 $esNueva = static fn(array $fila): bool => ($fila[$nuevaFlag] ?? false) === true;
 ?>
 <?php if ($block->apiKeyRechazada()): ?>
-    <p class="message message-error" data-role="khipu-aviso-key-rechazada"><?= $escaper->escapeHtml(__('Khipu rechazó la API Key guardada, así que no se consultaron los medios de pago de tu cuenta. Revisa que sea una API Key vigente de tu cuenta de Khipu (no el Secret) y guarda de nuevo.')) ?></p>
+    <p class="message message-error" data-role="khipu-aviso-key-rechazada"><?= $escaper->escapeHtml(__('Khipu rechazó la API Key guardada y Khipu no se ofrece en el checkout de las tiendas que la usan. Revisa que sea una API Key vigente de tu cuenta de Khipu (no el Secret) y guarda de nuevo.')) ?></p>
+<?php elseif ($block->rechazoAnotado()): ?>
+    <p class="message message-error" data-role="khipu-aviso-rechazo-anotado"><?= $escaper->escapeHtml(__('Khipu rechazó la API Key guardada. La volveremos a comprobar en unos minutos: si sigue rechazada, Khipu dejará de ofrecerse en el checkout. Revisa que sea una API Key vigente de tu cuenta de Khipu (no el Secret) y guarda de nuevo.')) ?></p>
 <?php elseif ($block->consultaFallida()): ?>
     <p class="message message-warning" data-role="khipu-aviso-sin-consulta"><?= $escaper->escapeHtml(__('No se pudo consultar a Khipu los medios de pago de tu cuenta. Se muestra lo último que se conoce; vuelve a abrir esta página en unos minutos.')) ?></p>
 <?php endif; ?>

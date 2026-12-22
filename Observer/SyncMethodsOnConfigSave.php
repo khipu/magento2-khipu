@@ -83,7 +83,11 @@ class SyncMethodsOnConfigSave implements ObserverInterface
         }
 
         $resultado = $this->connector->sync();
-        $this->changes->setPending(in_array($resultado, [Connector::REJECTED, Connector::UNAVAILABLE], true));
+        $this->changes->setPending(in_array(
+            $resultado,
+            [Connector::REJECTED, Connector::REJECTED_PENDING, Connector::UNAVAILABLE],
+            true
+        ));
 
         switch ($resultado) {
             case Connector::ACCEPTED:
@@ -96,6 +100,14 @@ class SyncMethodsOnConfigSave implements ObserverInterface
                 $this->messageManager->addErrorMessage((string) __(
                     'Khipu: las credenciales quedaron guardadas, pero la API de Khipu rechazó la API Key. '
                     . 'Revisa que sea una API Key vigente de tu cuenta de Khipu (no el Secret) y guarda de nuevo.'
+                ));
+                break;
+            case Connector::REJECTED_PENDING:
+                $this->messageManager->addErrorMessage((string) __(
+                    'Khipu: las credenciales quedaron guardadas, pero la API de Khipu rechazó la API Key. '
+                    . 'La volveremos a comprobar en unos minutos: si sigue rechazada, Khipu dejará de ofrecerse '
+                    . 'en el checkout. Revisa que sea una API Key vigente de tu cuenta de Khipu (no el Secret) '
+                    . 'y guarda de nuevo.'
                 ));
                 break;
             case Connector::UNAVAILABLE:

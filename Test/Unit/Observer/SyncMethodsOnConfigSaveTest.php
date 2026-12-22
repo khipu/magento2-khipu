@@ -122,6 +122,24 @@ class SyncMethodsOnConfigSaveTest extends TestCase
         $this->assertStringContainsString('rechazó la API Key', $this->mensajes[0][1]);
     }
 
+    /** Rechazo anotado, todavía sin marca: avisa que se vuelve a comprobar y deja pendiente. */
+    public function testRechazoAnotadoAvisaQueSeVuelveAComprobarYDejaPendiente(): void
+    {
+        $this->estado(cambio: true);
+        $this->connector->method('sync')->willReturn(Connector::REJECTED_PENDING);
+        $this->changes->expects($this->once())->method('setPending')->with(true);
+        $this->credentials->expects($this->never())->method('markApiKeyRejected');
+
+        $this->guardar();
+
+        $this->assertCount(1, $this->mensajes);
+        $this->assertSame('error', $this->mensajes[0][0]);
+        $this->assertStringContainsString('quedaron guardadas', $this->mensajes[0][1]);
+        $this->assertStringContainsString('rechazó la API Key', $this->mensajes[0][1]);
+        $this->assertStringContainsString('volveremos a comprobar', $this->mensajes[0][1]);
+        $this->assertStringContainsString('dejará de ofrecerse', $this->mensajes[0][1]);
+    }
+
     public function testSiKhipuNoRespondeAvisaQueLaTablaSeConservaYDejaPendiente(): void
     {
         $this->estado(cambio: true);

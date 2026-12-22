@@ -143,9 +143,8 @@ class ConnectorTest extends TestCase
         $deKhipu = [['id' => 'LIGOPAY', 'name' => 'LIGOPAY', 'logo_url' => '']];
         $actual = ['merchant_id' => '505127', 'methods' => []];
         $fusionada = ['merchant_id' => '505127', 'methods' => [['id' => 'LIGOPAY']]];
-        // El cuarto argumento: al guardar el panel, un rechazo confirmado marca de inmediato.
         $this->service->expects($this->once())->method('getPaymentMethods')
-            ->with('505127', 10, 'key', true)->willReturn($deKhipu);
+            ->with('505127', 10, 'key')->willReturn($deKhipu);
         $this->tabla->method('get')->willReturn($actual);
         $this->merger->expects($this->once())->method('merge')
             ->with($actual, $deKhipu, '505127', $this->isType('string'), 'embedded')
@@ -252,20 +251,32 @@ class ConnectorTest extends TestCase
     }
 
     /** El panel consulta a Khipu cada vez que arma la tabla: no hay vigencia de caché. */
-    /** Abrir el panel no es guardar: un rechazo ahí no marca de inmediato. */
-    public function testAbrirElPanelNoPideMarcaInmediata(): void
+    /**
+     * Al guardar, un rechazo confirmado solo queda anotado: la tabla se conserva
+     * y el resultado dice que la API Key se va a volver a comprobar.
+     */
+    public function testAlGuardarUnRechazoConfirmadoSoloQuedaAnotado(): void
     {
         $this->guardadas('key', '505127', 'sec');
-        $argumentos = [];
-        $this->service->method('getPaymentMethods')->willReturnCallback(function (...$a) use (&$argumentos) {
-            $argumentos = $a;
-            return [self::LIGO];
-        });
+        $this->service->method('getPaymentMethods')->willThrowException(new RefundException('Forbidden', 403, ''));
+        $this->credentials->method('isApiKeyRejected')->willReturn(false);
+        $this->credentials->method('pendingRejection')->willReturn(['ts' => 1, 'fp' => 'x']);
+        $this->credentials->expects($this->never())->method('markApiKeyRejected');
+        $this->nadaSeToca();
 
-        $this->crear()->accountMethods();
+        $this->assertSame(Connector::REJECTED_PENDING, $this->crear()->sync());
+    }
 
-        $this->assertSame(['505127', 5, 'key'], array_slice($argumentos, 0, 3));
-        $this->assertFalse($argumentos[3] ?? false);
+    /** Un 403 suelto que Service no confirmó (nada anotado ni marcado) cuenta como «Khipu no respondió». */
+    public function testAlGuardarUnRechazoSinConfirmarNoEsRechazo(): void
+    {
+        $this->guardadas('key', '505127', 'sec');
+        $this->service->method('getPaymentMethods')->willThrowException(new RefundException('Forbidden', 403, ''));
+        $this->credentials->method('isApiKeyRejected')->willReturn(false);
+        $this->credentials->method('pendingRejection')->willReturn(null);
+        $this->nadaSeToca();
+
+        $this->assertSame(Connector::UNAVAILABLE, $this->crear()->sync());
     }
 
     public function testCadaAperturaDelPanelConsultaAKhipu(): void
@@ -387,6 +398,24 @@ class ConnectorTest extends TestCase
         $this->assertTrue($c->apiKeyRejected());
     }
 
+    /** @dataProvider estadosDelRechazo */
+    public function testInformaSiHayUnRechazoAnotadoSinMarca(bool $marcada, ?array $anotado, bool $esperado): void
+    {
+        $this->credentials->method('isApiKeyRejected')->willReturn($marcada);
+        $this->credentials->method('pendingRejection')->willReturn($anotado);
+
+        $this->assertSame($esperado, $this->crear()->apiKeyRejectionPending());
+    }
+
+    public static function estadosDelRechazo(): array
+    {
+        return [
+            'nada' => [false, null, false],
+            'anotado' => [false, ['ts' => 1, 'fp' => 'x'], true],
+            'marcada' => [true, null, false],
+        ];
+    }
+
     /** La última lista buena de una cuenta no se le sirve a otra. */
     public function testOtrasCredencialesNoUsanLaListaDeLasAnteriores(): void
     {
@@ -412,21 +441,29 @@ class ConnectorTest extends TestCase
         }
     }
 
-    /** Con la API Key marcada como rechazada no se consulta: se usa el último bueno. */
-    public function testConLaApiKeyRechazadaNoSeConsulta(): void
+    /** Con la API Key marcada como rechazada también se consulta; mientras siga rechazada se usa el último bueno. */
+    public function testConLaApiKeyRechazadaElPanelConsultaIgual(): void
     {
         $this->guardadas('key', '505127', 'sec');
         $rechazada = false;
         $this->credentials->method('isApiKeyRejected')->willReturnCallback(static function () use (&$rechazada) {
             return $rechazada;
         });
-        $this->service->expects($this->once())->method('getPaymentMethods')->willReturn([self::LIGO]);
+        $this->service->expects($this->exactly(3))->method('getPaymentMethods')->willReturnOnConsecutiveCalls(
+            [self::LIGO],
+            $this->throwException(new RefundException('Forbidden', 403, '')),
+            [self::LIGO, self::NAVE]
+        );
         $c = $this->crear();
 
         $c->accountMethods();
         $rechazada = true;
         $this->ahora += 5000;
+        // Sigue rechazada: se muestra la última lista buena.
         $this->assertSame([self::LIGO], $c->accountMethods()['methods']);
+        $this->assertTrue($c->previewFailed());
+        // Khipu ya la acepta (Service borra la marca con el 2xx): lista al día, sin cron.
+        $this->assertSame([self::LIGO, self::NAVE], $c->accountMethods()['methods']);
         $this->assertFalse($c->previewFailed());
     }
 

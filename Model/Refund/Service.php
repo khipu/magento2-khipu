@@ -81,7 +81,7 @@ class Service
                 return false;
             }
 
-            return $this->anotarSiSeConfirma($code, $endpoint, $apiKey, $merchantId, false);
+            return $this->anotarSiSeConfirma($code, $endpoint, $apiKey, $merchantId);
         } catch (\Throwable $e) {
             return false;
         }
@@ -188,24 +188,18 @@ class Service
     /**
      * GET /v3/merchants/{id}/paymentMethods
      *
-     * @param string|null $apiKey    Si viene, reemplaza la API key de la configuración
-     *                               (por ejemplo la que el admin aún no guarda).
-     * @param bool        $inmediato true al guardar el panel: un rechazo confirmado
-     *                               deja la marca en el momento.
+     * @param string|null $apiKey Si viene, reemplaza la API key de la configuración
+     *                            (por ejemplo la que el admin aún no guarda).
      * @return list<array{id:string,name:string,logo_url:string}> medios en el orden de Khipu.
      * @throws RefundException
      */
-    public function getPaymentMethods(
-        string $merchantId,
-        int $timeout,
-        ?string $apiKey = null,
-        bool $inmediato = false
-    ): array {
+    public function getPaymentMethods(string $merchantId, int $timeout, ?string $apiKey = null): array
+    {
         $respuesta = $this->request(
             'GET',
             '/v3/merchants/' . rawurlencode($merchantId) . '/paymentMethods',
             null,
-            ['timeout' => $timeout, 'api_key' => $apiKey, 'immediate' => $inmediato]
+            ['timeout' => $timeout, 'api_key' => $apiKey]
         );
 
         $this->exigirCampos($respuesta, ['paymentMethods'], 'GET /v3/merchants/{id}/paymentMethods');
@@ -257,7 +251,7 @@ class Service
     }
 
     /**
-     * @param array{api_key?:?string,user_agent?:?string,timeout?:int,immediate?:bool} $opciones
+     * @param array{api_key?:?string,user_agent?:?string,timeout?:int} $opciones
      * @throws RefundException
      */
     private function request(string $method, string $path, ?string $body = null, array $opciones = []): \stdClass
@@ -302,7 +296,7 @@ class Service
         $raw = (string) $this->http->getBody();
         $decoded = json_decode($raw);
 
-        $this->revisarCredenciales($status, $raw, (string) $apiKey, $method, $path, !empty($opciones['immediate']));
+        $this->revisarCredenciales($status, $raw, (string) $apiKey, $method, $path);
 
         // Khipu puede responder el DELETE con 204 o con 200 sin cuerpo: para ese
         // método cualquier 2xx es éxito y el cuerpo es opcional.
@@ -326,19 +320,12 @@ class Service
 
     /**
      * Si la respuesta rechaza la API Key configurada y una segunda consulta (de
-     * medios) lo confirma, anota el rechazo o, al guardar el panel, deja la marca
-     * (ver anotarSiSeConfirma()).
+     * medios) lo confirma, anota el rechazo (ver anotarSiSeConfirma()).
      * Si la API la acepta (2xx), borra una marca vigente. Una llamada con otra
      * API Key no marca ni borra nada.
      */
-    private function revisarCredenciales(
-        int $status,
-        string $raw,
-        string $apiKey,
-        string $method,
-        string $path,
-        bool $inmediato = false
-    ): void {
+    private function revisarCredenciales(int $status, string $raw, string $apiKey, string $method, string $path): void
+    {
         try {
             $rechazo = CredentialState::isRejection($status, $raw);
             $aceptada = $status >= 200 && $status < 300;
@@ -366,7 +353,7 @@ class Service
                 return;
             }
             if ($merchantId !== '') {
-                $this->anotarSiSeConfirma($status, $endpoint, $apiKey, $merchantId, $inmediato);
+                $this->anotarSiSeConfirma($status, $endpoint, $apiKey, $merchantId);
             }
         } catch (\Throwable $e) {
             // El estado de las credenciales nunca cambia el resultado de la llamada.
@@ -377,13 +364,12 @@ class Service
      * Un rechazo suelto no cuenta: se confirma siempre con una consulta de
      * medios aparte, con las credenciales configuradas. Si esa consulta acepta
      * la API Key, lo anotado se borra; si no responde o falla por otra cosa, no
-     * cambia nada. Si también la rechaza: al guardar el panel ($inmediato) la
-     * marca queda en el momento; en el resto de los casos el rechazo se anota
-     * y la marca queda con otro rechazo pasado un tiempo mínimo.
+     * cambia nada. Si también la rechaza, el rechazo se anota y la marca queda
+     * con otro rechazo pasado un tiempo mínimo (también al guardar el panel).
      *
      * @return bool true si la API Key quedó marcada como rechazada
      */
-    private function anotarSiSeConfirma(int $code, string $endpoint, string $apiKey, string $merchantId, bool $inmediato): bool
+    private function anotarSiSeConfirma(int $code, string $endpoint, string $apiKey, string $merchantId): bool
     {
         $confirmacion = $this->consultaDeConfirmacion($apiKey, $merchantId);
         if ($confirmacion === false) {
@@ -393,13 +379,7 @@ class Service
             return false;
         }
 
-        $fp = CredentialState::fingerprint($merchantId, $apiKey);
-        if (!$inmediato) {
-            return $this->credentials->noteRejection($code, $endpoint, $fp);
-        }
-        $this->credentials->markApiKeyRejected($code, $endpoint, $fp);
-
-        return $this->credentials->isApiKeyRejected();
+        return $this->credentials->noteRejection($code, $endpoint, CredentialState::fingerprint($merchantId, $apiKey));
     }
 
     /**

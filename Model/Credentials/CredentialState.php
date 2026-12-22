@@ -19,12 +19,12 @@ use Psr\Log\LoggerInterface;
  *   contar. Un cron la vuelve a probar cada 5 minutos durante la primera hora y
  *   después cada hora; se borra al guardar la configuración con una API Key
  *   aceptada o cuando la API vuelve a aceptar la API Key.
- * - Primer rechazo anotado: fuera del panel, un rechazo no deja la marca en el
- *   momento. Queda anotado, Khipu se sigue ofreciendo y la marca queda con otro
+ * - Primer rechazo anotado: un rechazo no deja la marca en el momento, tampoco
+ *   al guardar la configuración. Queda anotado, Khipu se sigue ofreciendo y la marca queda con otro
  *   rechazo al menos un minuto después (del cron o de la siguiente llamada a
  *   la API). Si la API acepta la API Key, lo anotado se borra; también caduca
- *   solo y deja de contar si cambian las credenciales. Guardar la configuración
- *   marca de inmediato: quien guarda ve el aviso y puede corregir.
+ *   solo y deja de contar si cambian las credenciales. Quien guarda la
+ *   configuración ve un aviso de que la API Key fue rechazada y puede corregir.
  * - Secret desactualizado: cuando varias notificaciones de pago seguidas llegan
  *   con una firma que no calza con el Secret, se avisa en el admin. Khipu sigue
  *   disponible.
@@ -141,6 +141,18 @@ class CredentialState
     }
 
     /**
+     * ¿Es la marca vigente de estas credenciales? Una tienda que cobra con
+     * otra API Key (configurada en su sitio web) no queda marcada por el
+     * rechazo de la API Key del alcance por defecto.
+     */
+    public function isApiKeyRejectedFor(string $merchantId, string $apiKey): bool
+    {
+        $marca = $this->apiKeyRejection();
+
+        return $marca !== null && hash_equals((string) $marca['fp'], self::fingerprint($merchantId, $apiKey));
+    }
+
+    /**
      * El primer rechazo vigente de las credenciales configuradas, todavía sin
      * marca. Uno de otras credenciales o caducado se borra.
      */
@@ -172,8 +184,7 @@ class CredentialState
     }
 
     /**
-     * Anota un rechazo de la API Key hecho con estas credenciales, fuera del
-     * panel. El primero no deja la marca: queda anotado y Khipu se sigue
+     * Anota un rechazo de la API Key hecho con estas credenciales. El primero no deja la marca: queda anotado y Khipu se sigue
      * ofreciendo. La marca queda con un rechazo que llega al menos
      * PENDING_MIN_INTERVAL después del primero, o si ya estaba marcada.
      *
@@ -373,7 +384,8 @@ class CredentialState
             $this->notifier->addCritical(
                 (string) __('Khipu está deshabilitado en tu checkout'),
                 (string) __(
-                    'La API de Khipu rechaza la API Key configurada (HTTP %1). Revisa la API Key en '
+                    'La API de Khipu rechaza la API Key configurada (HTTP %1), así que Khipu dejó de ofrecerse '
+                    . 'en las tiendas que usan esta API Key. Revisa la API Key en '
                     . 'Stores › Configuration › Sales › Payment Methods › Khipu y guarda la configuración: '
                     . 'Khipu vuelve a aparecer cuando la API la acepte.',
                     $code

@@ -68,6 +68,15 @@ class PaymentMethodsTable extends Field
         return $this->connector->apiKeyRejected();
     }
 
+    /**
+     * Khipu rechazó la API Key guardada, pero todavía no está marcada: se va a
+     * volver a comprobar. Ese aviso reemplaza al de «no se pudo consultar».
+     */
+    public function rechazoAnotado(): bool
+    {
+        return $this->connector->apiKeyRejectionPending();
+    }
+
     /** La tabla tal como está guardada: es la que usa el checkout. Los avisos se calculan con ella. */
     public function getTablaGuardada(): ?array
     {

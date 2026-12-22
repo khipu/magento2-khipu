@@ -132,10 +132,29 @@ class Simplified extends AbstractMethod
         $this->credentialState = $credentialState;
     }
 
+    /**
+     * ¿Está marcada como rechazada la API Key con la que cobra la tienda de
+     * este carro? La marca es de las credenciales del alcance por defecto: una
+     * tienda con su propia API Key no deja de ofrecer Khipu por ella.
+     */
+    private function apiKeyRechazada(?CartInterface $quote): bool
+    {
+        if (!$this->credentialState->isApiKeyRejected()) {
+            return false;
+        }
+        $storeId = $quote !== null ? $quote->getStoreId() : null;
+        $apiKey = (string) $this->getConfigData('api_key', $storeId);
+        if ($apiKey === '') {
+            return true;
+        }
+
+        return $this->credentialState->isApiKeyRejectedFor((string) $this->getConfigData('merchant_id', $storeId), $apiKey);
+    }
+
     public function isAvailable(?CartInterface $quote = null)
     {
         return parent::isAvailable($quote)
-            && !$this->credentialState->isApiKeyRejected()
+            && !$this->apiKeyRechazada($quote)
             && $this->isOfferedInCheckout()
             && $this->hasPayableMethod($quote);
     }

@@ -1416,6 +1416,33 @@ class SimplifiedTest extends TestCase
         $this->assertFalse($this->method->isAvailable($this->carro('PEN', 100)));
     }
 
+    /**
+     * La marca es de las credenciales del alcance por defecto: una tienda que
+     * cobra con otra API Key (la de su sitio web) sigue ofreciendo Khipu, y
+     * una que cobra con la marcada, no.
+     *
+     * @dataProvider tiendasConApiKeyPropia
+     */
+    public function testLaMarcaSoloApagaALaTiendaQueCobraConEsaApiKey(bool $esLaMarcada, bool $seOfrece): void
+    {
+        $this->checkoutCon([$this->fila('SIMPLIFIED_TRANSFER', Simplified::MODE_EMBEDDED)]);
+        $this->configuracion([
+            'payment/simplified/active' => '1',
+            'payment/simplified/api_key' => 'KEY-DEL-SITIO',
+            'payment/simplified/merchant_id' => '505127',
+        ]);
+        $this->credentialState->method('isApiKeyRejected')->willReturn(true);
+        $this->credentialState->expects($this->once())->method('isApiKeyRejectedFor')
+            ->with('505127', 'KEY-DEL-SITIO')->willReturn($esLaMarcada);
+
+        $this->assertSame($seOfrece, $this->method->isAvailable($this->carro('PEN', 100)));
+    }
+
+    public static function tiendasConApiKeyPropia(): array
+    {
+        return ['cobra con otra API Key' => [false, true], 'cobra con la marcada' => [true, false]];
+    }
+
     /** Sin tabla (botón único) también se oculta. */
     public function testConLaApiKeyRechazadaYSinTablaKhipuNoSeOfrece(): void
     {
