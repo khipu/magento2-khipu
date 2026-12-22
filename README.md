@@ -93,13 +93,10 @@ You can install the khipu plugin via [Composer](http://getcomposer.org/). Run th
 - The "API Key" and "Secret" fields of the configuration now explain what each one is for, so they are not mistaken for each other.
 - Each payment method in the checkout now shows an icon to the right of its name, 36 px high (28 px on narrow screens). A long name wraps instead of pushing the icon to a line of its own. The icon follows the currency of the order (Chile, Peru or Argentina).
 - "Estado del pago Exitoso" now defaults to Processing. A paid order always ends in a valid state: if the field is empty, or holds a status that does not belong to a paid order, the order goes to Processing.
-- Fixed: the checkout failure page now only cancels a pending order that was placed with Khipu. Pending orders of other payment methods are left as they are.
-- The checkout failure page cancels a pending Khipu order only when the request carries that order's cancel token. The token travels in the charge's cancel URL and in the checkout itself. Orders whose charge was created with an earlier version keep working as before.
-- When the failure page cancels an order that was not paid, the coupon used in it becomes available again, so it is still applied in the restored cart.
-- Two requests at the same time for the same order (a double click, two tabs) now end with a single charge.
+- When an unpaid Khipu order is cancelled from the checkout, the coupon used in it becomes available again, so it is still applied in the restored cart.
 - The charge's subject and description are trimmed to the lengths Khipu accepts (255 and 5120 characters), so an order with many products can still be paid.
 - If the API Key or the Secret is pasted without clearing the masked field first, the leading asterisks are dropped when saving.
-- Payment notifications: if the store fails unexpectedly while processing a verified notification, it now answers HTTP 500 without details, so Khipu retries later. The signature header is also read correctly when it has spaces or extra fields.
+- Payment notifications: if the store fails unexpectedly while processing a notification, it now answers HTTP 500, so Khipu retries later.
 - The code runs on PHP 8.4 without deprecation notices.
 
 > **Upgrading to 2.8.2:** run `php bin/magento setup:upgrade`, `php bin/magento setup:di:compile` and `php bin/magento setup:static-content:deploy` after updating, as usual. `setup:upgrade` also renames "Transferencia normal" to "Transferencia manual" in the saved payment methods table when the name was never changed. There is nothing to configure.
